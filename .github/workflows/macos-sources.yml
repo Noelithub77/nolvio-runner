@@ -40,6 +40,7 @@ jobs:
       HOMEBREW_NO_AUTO_UPDATE: 1
       HOMEBREW_NO_INSTALL_CLEANUP: 1
       HOMEBREW_NO_ANALYTICS: 1
+      RUNTIME_DIR: kmp/composeApp/src/desktopMain/native/macos/runtime/arm64
     steps:
       - uses: actions/checkout@v6
         with:
@@ -54,10 +55,28 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v6
 
-      - name: Install libmpv
+      # The same libmpv bundle the Mac release ships (shared cache), so this tests what users run.
+      - id: week
+        run: echo "value=$(date +%G-%V)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v4
+        with:
+          path: ${{ env.RUNTIME_DIR }}
+          key: macos-libmpv-dash-arm64-${{ steps.week.outputs.value }}
+
+      - uses: actions/checkout@v6
+        with:
+          path: .runner
+          sparse-checkout: scripts
+
+      - name: Bundle libmpv
         run: |
-          brew install mpv
-          echo "NOLVIO_LIBMPV_PATH=$(brew --prefix)/lib/libmpv.2.dylib" >> "$GITHUB_ENV"
+          if [ -f "$RUNTIME_DIR/libmpv.2.dylib" ]; then
+            echo "Using the cached libmpv bundle"
+          else
+            .runner/scripts/bundle-macos-libmpv.sh "$RUNTIME_DIR"
+          fi
+          echo "NOLVIO_LIBMPV_PATH=$GITHUB_WORKSPACE/$RUNTIME_DIR/libmpv.2.dylib" >> "$GITHUB_ENV"
 
       - name: Write local.properties
         env:
