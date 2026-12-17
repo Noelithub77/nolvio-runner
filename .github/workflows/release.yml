@@ -513,18 +513,21 @@ jobs:
             done
             return 1
           }
+          content_type() {
+            case "$1" in
+              *.apk) echo "application/vnd.android.package-archive" ;;
+              *.AppImage) echo "application/vnd.appimage" ;;
+              *.dmg) echo "application/x-apple-diskimage" ;;
+              *) echo "application/x-msi" ;;
+            esac
+          }
           # publish_feed <feed folder> <files...>: uploads the files under <feed>/<tag>/ and puts this release first in <feed>/releases.json.
           publish_feed() {
             local feed=$1 assets='[]' file name ctype release keep_tags prefix
             shift
             for file in "$@"; do
               name=$(basename "${file}")
-              case "${name}" in
-                *.apk) ctype="application/vnd.android.package-archive" ;;
-                *.AppImage) ctype="application/vnd.appimage" ;;
-                *.dmg) ctype="application/x-apple-diskimage" ;;
-                *) ctype="application/x-msi" ;;
-              esac
+              ctype=$(content_type "${name}")
               s3_cp_retry "${file}" "s3://nolvio/${feed}/${tag}/${name}" --content-type "${ctype}"
               assets=$(jq --arg name "${name}" --arg url "${PUBLIC}/${feed}/${tag}/${name}" --argjson size "$(stat -c%s "${file}")" --arg ctype "${ctype}" \
                 '. + [{name: $name, browser_download_url: $url, size: $size, content_type: $ctype}]' <<< "${assets}")
@@ -557,12 +560,14 @@ jobs:
             done
             s3 cp releases.json "s3://nolvio/${feed}/releases.json" --content-type application/json --cache-control "no-cache, max-age=0, must-revalidate"
             echo "Published ${tag}: ${PUBLIC}/${feed}/releases.json"
-            # A link that always downloads the newest file, e.g. latest/nolvio-macos-arm64.dmg. R2 copies it in place.
+            # A link that always downloads the newest file, e.g. latest/nolvio-macos-arm64.dmg. Uploaded again rather
+            # than copied in R2: the CLI's server-side copy reads object tags, which R2 doesn't implement.
             for file in "$@"; do
               name=$(basename "${file}")
               stable=${name/-${NOLVIO_APP_VERSION}./.}
               [[ "${stable}" != "${name}" ]] || continue
-              s3 cp "s3://nolvio/${feed}/${tag}/${name}" "s3://nolvio/latest/${stable}" --cache-control "no-cache, max-age=0, must-revalidate"
+              s3_cp_retry "${file}" "s3://nolvio/latest/${stable}" --content-type "$(content_type "${name}")" \
+                --cache-control "no-cache, max-age=0, must-revalidate"
               echo "Latest: ${PUBLIC}/latest/${stable}"
             done
           }
