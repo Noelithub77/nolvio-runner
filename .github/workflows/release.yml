@@ -378,7 +378,8 @@ jobs:
   macos:
     needs: version
     if: ${{ needs.version.outputs.macos == 'true' }}
-    # Apple silicon. The DMG is unsigned: Gatekeeper asks once, then the app opens normally.
+    # Apple silicon. The DMG is ad-hoc signed, not notarized: a browser download needs Open Anyway once;
+    # install.sh copies the app with curl, which Gatekeeper doesn't check.
     runs-on: macos-latest
     timeout-minutes: 60
     env:
@@ -587,15 +588,15 @@ jobs:
           repository: Noelithub77/nolvio
           ssh-key: ${{ secrets.NOLVIO_DEPLOY_KEY }}
           ref: ${{ needs.version.outputs.sha }}
-          sparse-checkout: kmp/scripts/linux/install.sh
+          sparse-checkout: kmp/scripts/install.sh
           sparse-checkout-cone-mode: false
           path: src
 
-      # The one-line Linux install (`curl -fsSL <r2.dev>/install.sh | sh`) reads the app feed.
-      - name: Publish Linux installer
+      # The one-line Linux and Mac install (`curl -fsSL <cdn>/install.sh | sh`) reads the app feed.
+      - name: Publish Linux and Mac installer
         if: ${{ steps.built.outputs.any == 'true' }}
         run: |
-          aws s3 cp src/kmp/scripts/linux/install.sh s3://nolvio/install.sh --endpoint-url "${R2_ENDPOINT}" \
+          aws s3 cp src/kmp/scripts/install.sh s3://nolvio/install.sh --endpoint-url "${R2_ENDPOINT}" \
             --content-type "text/plain; charset=utf-8" --cache-control "no-cache, max-age=0, must-revalidate"
 
       # A partial release (only the phone, say) adds its files to the version's release instead of replacing it.
