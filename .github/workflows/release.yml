@@ -1,0 +1,624 @@
+name: Nolvio release
+
+# Builds the private Noelithub77/nolvio (branch nolvio) on this public repo's free runners. One release for every
+# Nolvio app, versioned by that repo's VERSION file: the TV APK from tv/, and the phone APK, Windows MSIs, Linux
+# AppImage and macOS DMG from kmp/. Each app keeps its own GitHub-style feed on https://cdn.nolvio.dpdns.org
+# (tv/releases.json and app/releases.json), which its in-app updater reads, the newest of each file is copied to
+# https://cdn.nolvio.dpdns.org/latest/ under a name without the version, and all files go into one GitHub Release
+# here. The deploy key only reads the private repo. Anyone can read these logs, so nothing may print source or secrets.
+on:
+  workflow_dispatch:
+    inputs:
+      platforms:
+        description: Platforms to build (tv, android, linux, macos, windows_x64, windows_arm64)
+        type: string
+        default: tv,android,linux,macos,windows_x64,windows_arm64
+      force:
+        # Off: a platform whose source hasn't changed since its last published build is skipped.
+        description: Rebuild selected platforms even when unchanged
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+# Releases queue rather than cancel each other, since the phone and TV scripts each start one.
+concurrency:
+  group: nolvio-kmp-release
+  cancel-in-progress: false
+
+env:
+  WEBVIEW2_VERSION: 1.0.4078.44
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      value: ${{ steps.read.outputs.value }}
+      sha: ${{ steps.read.outputs.sha }}
+      build_number: ${{ steps.read.outputs.build_number }}
+      linux_builds: ${{ steps.read.outputs.linux_builds }}
+      windows_arm64: ${{ steps.read.outputs.windows_arm64 }}
+      windows_x64: ${{ steps.read.outputs.windows_x64 }}
+      macos: ${{ steps.read.outputs.macos }}
+    steps:
+      # Full history without file contents: enough to list what changed since each platform's last build.
+      - uses: actions/checkout@v6
+        with:
+          repository: Noelithub77/nolvio
+          ssh-key: ${{ secrets.NOLVIO_DEPLOY_KEY }}
+          ref: nolvio
+          fetch-depth: 0
+          filter: blob:none
+      - id: read
+        name: Pick changed platforms and check VERSION is newer than the feeds they update
+        env:
+          FORCE: ${{ inputs.force }}
+          PLATFORMS: ${{ inputs.platforms }}
+        run: |
+          version=$(tr -d '[:space:]' < VERSION)
+          [[ "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "VERSION must be MAJOR.MINOR.PATCH, got '${version}'" >&2; exit 1; }
+          # Installed apps only update to a higher version, so a release that isn't higher would reach nobody.
+          check() {
+            local live
+            live=$( (curl -fsSL "https://cdn.nolvio.dpdns.org/$1/releases.json" || echo '[]') | jq -r '.[0].tag_name // "v0.0.0"' | sed 's/^v//')
+            if [[ "${live}" == "${version}" || "$(printf '%s\n%s\n' "${live}" "${version}" | sort -V | tail -n1)" != "${version}" ]]; then
+              echo "VERSION ${version} is not newer than the published $1 ${live}; bump VERSION first." >&2
+              exit 1
+            fi
+          }
+          # Each feed entry's body reads "Build <n> of <sha>.", the commit its files were built from.
+          curl -fsSL "https://cdn.nolvio.dpdns.org/tv/releases.json" -o tv.json || echo '[]' > tv.json
+          curl -fsSL "https://cdn.nolvio.dpdns.org/app/releases.json" -o app.json || echo '[]' > app.json
+          # changed <feed json> <asset name regex> <paths...>: true unless the newest build with that asset
+          # is from a commit we have and nothing under <paths> changed since.
+          changed() {
+            local feed=$1 asset=$2 sha
+            shift 2
+            sha=$(jq -r --arg re "${asset}" '[.[] | select(any(.assets[]?; .name | test($re)))][0].body // ""' "${feed}" | sed -nE 's/.* of ([0-9a-f]{7,40})\..*/\1/p')
+            if [[ -z "${sha}" ]] || ! git cat-file -e "${sha}^{commit}" 2>/dev/null; then echo true; return; fi
+            if git diff --quiet "${sha}" HEAD -- "$@"; then echo false; else echo true; fi
+          }
+          # build <platform>: true when forced or when its source changed since its newest published build.
+          build() {
+            local result=true
+            if [[ "${FORCE}" != true ]]; then
+              case "$1" in
+                tv) result=$(changed tv.json '^nolvio-tv-.*\.apk$' tv core) ;;
+                android) result=$(changed app.json '^nolvio-phone-.*\.apk$' kmp core) ;;
+                linux) result=$(changed app.json '^nolvio-linux-.*\.AppImage$' kmp core) ;;
+                windows_x64) result=$(changed app.json '^nolvio-windows-[0-9].*\.msi$' kmp core) ;;
+                windows_arm64) result=$(changed app.json '^nolvio-windows-arm64-.*\.msi$' kmp core) ;;
+                macos) result=$(changed app.json '^nolvio-macos-.*\.dmg$' kmp core) ;;
+              esac
+            fi
+            [[ "${result}" == true ]] || echo "Skipping $1: unchanged since its last published build."
+            [[ "${result}" == true ]]
+          }
+          list() { tr -d '[:space:]' <<< "$1" | tr ',' '\n' | sed '/^$/d'; }
+          mapfile -t selected < <(list "${PLATFORMS}")
+          seen=" "
+          for p in "${selected[@]}"; do
+            [[ " tv android linux macos windows_x64 windows_arm64 " == *" ${p} "* ]] ||
+              { echo "Unknown platform '${p}'; use tv, android, linux, macos, windows_x64 or windows_arm64." >&2; exit 1; }
+            [[ "${seen}" != *" ${p} "* ]] || { echo "'${p}' is listed twice." >&2; exit 1; }
+            seen+="${p} "
+          done
+          linux_builds=() windows_x64=false windows_arm64=false macos=false
+          for p in "${selected[@]}"; do
+            if build "${p}"; then
+              case "${p}" in
+                windows_x64) windows_x64=true ;;
+                windows_arm64) windows_arm64=true ;;
+                macos) macos=true ;;
+                *) linux_builds+=("${p}") ;;
+              esac
+            fi
+          done
+          json() { if (($#)); then printf '%s\n' "$@" | jq -R . | jq -sc .; else echo '[]'; fi; }
+          {
+            echo "linux_builds=$(json "${linux_builds[@]}")"
+            echo "windows_x64=${windows_x64}"
+            echo "windows_arm64=${windows_arm64}"
+            echo "macos=${macos}"
+            echo "sha=$(git rev-parse HEAD)"
+          } >> "$GITHUB_OUTPUT"
+          all=" ${linux_builds[*]} "
+          [[ "${windows_x64}" == true ]] && all+="windows_x64 "
+          [[ "${windows_arm64}" == true ]] && all+="windows_arm64 "
+          [[ "${macos}" == true ]] && all+="macos "
+          if [[ "${all}" == *" tv "* ]]; then check tv; fi
+          if [[ "${all// tv /}" =~ [a-z] ]]; then check app; fi
+          if [[ ! "${all}" =~ [a-z] ]]; then
+            echo "::notice::Nothing to build: no platform listed, or none changed since its last published build (set force to rebuild)."
+          fi
+          echo "value=${version}" >> "$GITHUB_OUTPUT"
+          # Local releases (`ops.py app release`) number their builds too, so stay above every published build.
+          last=$(jq -s '[.[][].body | capture("^Build (?<n>[0-9]+) ").n | tonumber] | max // 0' tv.json app.json)
+          echo "build_number=$(( GITHUB_RUN_NUMBER > last ? GITHUB_RUN_NUMBER : last + 1 ))" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: version
+    if: ${{ needs.version.outputs.linux_builds != '[]' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(needs.version.outputs.linux_builds) }}
+    uses: ./.github/workflows/release-build.yml
+    with:
+      platform: ${{ matrix.platform }}
+      version: ${{ needs.version.outputs.value }}
+      build_number: ${{ needs.version.outputs.build_number }}
+      sha: ${{ needs.version.outputs.sha }}
+    secrets: inherit
+
+  windows-arm64:
+    needs: version
+    if: ${{ needs.version.outputs.windows_arm64 == 'true' }}
+    runs-on: windows-11-arm
+    timeout-minutes: 90
+    env:
+      NOLVIO_APP_VERSION: ${{ needs.version.outputs.value }}
+      BUILD_NUMBER: ${{ needs.version.outputs.build_number }}
+      NUVIO_DESKTOP_VERSION_NAME: 1.1.${{ needs.version.outputs.build_number }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: Noelithub77/nolvio
+          ssh-key: ${{ secrets.NOLVIO_DEPLOY_KEY }}
+          ref: ${{ needs.version.outputs.sha }}
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: microsoft
+          java-version: 21  # AppCDS archive (aot in composeApp) needs JDK 21+
+          architecture: aarch64
+
+      - uses: gradle/actions/setup-gradle@v6
+
+      - name: Write local.properties
+        shell: bash
+        env:
+          PUBLIC_PROPERTIES_BASE64: ${{ secrets.NOLVIO_PUBLIC_PROPERTIES_BASE64 }}
+        run: |
+          printf '%s' "$PUBLIC_PROPERTIES_BASE64" | base64 --decode > kmp/local.properties
+          grep -Eq '^NUVIO_SUPABASE_URL=.+' kmp/local.properties
+          grep -Eq '^NUVIO_SUPABASE_ANON_KEY=.+' kmp/local.properties
+
+      - name: Fetch WebView2 SDK (ARM64)
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP "webview2.zip"
+          $root = Join-Path $env:RUNNER_TEMP "webview2"
+          Invoke-WebRequest "https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/$env:WEBVIEW2_VERSION" -OutFile $zip
+          Expand-Archive $zip -DestinationPath $root
+          if (-not (Test-Path (Join-Path $root "build\native\arm64\WebView2Loader.dll.lib"))) {
+            throw "The WebView2 SDK has no arm64 loader."
+          }
+          "WEBVIEW2_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Fetch ARM64 libmpv
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          asset=$(gh api repos/shinchiro/mpv-winbuild-cmake/releases/latest \
+            -q '.assets[] | select(.name | test("^mpv-dev-aarch64-.*\\.7z$")) | .browser_download_url' | head -n1)
+          mkdir -p "$RUNNER_TEMP/mpv-dev" "$RUNNER_TEMP/mpv"
+          curl -fsSL "$asset" -o "$RUNNER_TEMP/mpv-dev.7z"
+          7z x -y "-o$RUNNER_TEMP/mpv-dev" "$RUNNER_TEMP/mpv-dev.7z" > /dev/null
+          dll=$(find "$RUNNER_TEMP/mpv-dev" -name libmpv-2.dll | head -n1)
+          cp "$dll" "$RUNNER_TEMP/mpv/"
+          echo "MPV_RUNTIME_DIR=$(cygpath -w "$RUNNER_TEMP/mpv")" >> "$GITHUB_ENV"
+
+      - name: Read quickjs-kt version
+        id: quickjs
+        shell: bash
+        run: echo "version=$(sed -n 's/^quickjsKt = "\(.*\)"/\1/p' kmp/gradle/libs.versions.toml)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v4
+        id: quickjs-cache
+        with:
+          path: kmp/composeApp/src/desktopMain/resources/jni/windows_aarch64/libquickjs.dll
+          key: quickjs-kt-${{ steps.quickjs.outputs.version }}-windows-aarch64-v1
+
+      - name: Build QuickJS for ARM64
+        if: steps.quickjs-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        shell: bash
+        env:
+          ZIG_VERSION: 0.12.0
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/quickjs-kt"
+          git clone -q --depth 1 --branch "v${{ steps.quickjs.outputs.version }}" \
+            --recurse-submodules --shallow-submodules https://github.com/dokar3/quickjs-kt.git "$src"
+          curl -fsSL "https://ziglang.org/download/$ZIG_VERSION/zig-windows-aarch64-$ZIG_VERSION.zip" -o "$RUNNER_TEMP/zig.zip"
+          pwsh -NoProfile -Command "Expand-Archive -Path '$(cygpath -w "$RUNNER_TEMP/zig.zip")' -DestinationPath '$(cygpath -w "$RUNNER_TEMP")'"
+          zig="$RUNNER_TEMP/zig-windows-aarch64-$ZIG_VERSION/zig.exe"
+          out="$GITHUB_WORKSPACE/kmp/composeApp/src/desktopMain/resources/jni/windows_aarch64"
+          mkdir -p "$out"
+          cd "$src/quickjs/native"
+          version=$(tr -d '\r\n' < quickjs/VERSION)
+          mapfile -t pthreads < <(find winpthreads/src -name '*.c' -o -name '*.S')
+          java_home=$(cygpath -m "$JAVA_HOME")
+          "$zig" cc -target aarch64-windows-gnu -shared -Os -fno-sanitize=undefined -std=gnu99 \
+            -DCONFIG_WIN32 -DCONFIG_BIGNUM "-DCONFIG_VERSION=\"$version\"" \
+            -Iquickjs -Icommon -Ic-vector -Ijni -Ijni/mapping -Iwinpthreads/include \
+            "-I$java_home/include" "-I$java_home/include/win32" \
+            quickjs/cutils.c quickjs/dtoa.c quickjs/libregexp.c quickjs/libunicode.c quickjs/quickjs.c \
+            common/quickjs_version.c common/quickjs_interrupt.c common/stack_chk.c \
+            jni/*.c jni/mapping/*.c "${pthreads[@]}" \
+            -o "$out/libquickjs.dll"
+
+      - name: Build Windows ARM64 MSI
+        shell: pwsh
+        working-directory: kmp
+        run: |
+          $code = 10000 + [int]$env:BUILD_NUMBER
+          & .\gradlew.bat `
+            :composeApp:packageReleaseMsi `
+            "-Pnuvio.desktop.versionCode=$code" `
+            "-Pnuvio.desktop.versionName=$env:NOLVIO_APP_VERSION" `
+            "-Pnuvio.webview2.dir=$env:WEBVIEW2_ROOT" `
+            "-Pnuvio.windows.libmpv.runtimeDir=$env:MPV_RUNTIME_DIR" `
+            "-Pcompose.desktop.packaging.checkJdkVendor=false" `
+            --no-configuration-cache `
+            --no-daemon `
+            --stacktrace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Collect ARM64 MSI
+        shell: bash
+        run: |
+          msi=$(find kmp/composeApp/build/compose/binaries kmp/composeApp/build/compose/release-msis -name '*.msi' 2>/dev/null | head -n1)
+          mkdir -p dist-win-arm64
+          cp "$msi" "dist-win-arm64/nolvio-windows-arm64-${NOLVIO_APP_VERSION}.msi"
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: nolvio-windows-arm64-msi
+          path: dist-win-arm64/*.msi
+          # Everything is uploaded to R2 and the GitHub Release by the publish job.
+          retention-days: 1
+
+  windows-x64:
+    needs: version
+    if: ${{ needs.version.outputs.windows_x64 == 'true' }}
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      NOLVIO_APP_VERSION: ${{ needs.version.outputs.value }}
+      BUILD_NUMBER: ${{ needs.version.outputs.build_number }}
+      NUVIO_DESKTOP_VERSION_NAME: 1.1.${{ needs.version.outputs.build_number }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: Noelithub77/nolvio
+          ssh-key: ${{ secrets.NOLVIO_DEPLOY_KEY }}
+          ref: ${{ needs.version.outputs.sha }}
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21  # AppCDS archive (aot in composeApp) needs JDK 21+
+
+      - uses: gradle/actions/setup-gradle@v6
+
+      - name: Write local.properties
+        shell: bash
+        env:
+          PUBLIC_PROPERTIES_BASE64: ${{ secrets.NOLVIO_PUBLIC_PROPERTIES_BASE64 }}
+        run: |
+          printf '%s' "$PUBLIC_PROPERTIES_BASE64" | base64 --decode > kmp/local.properties
+          grep -Eq '^NUVIO_SUPABASE_URL=.+' kmp/local.properties
+          grep -Eq '^NUVIO_SUPABASE_ANON_KEY=.+' kmp/local.properties
+
+      - name: Fetch WebView2 SDK (x64)
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP "webview2.zip"
+          $root = Join-Path $env:RUNNER_TEMP "webview2"
+          Invoke-WebRequest "https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/$env:WEBVIEW2_VERSION" -OutFile $zip
+          Expand-Archive $zip -DestinationPath $root
+          if (-not (Test-Path (Join-Path $root "build\native\x64\WebView2Loader.dll.lib"))) {
+            throw "The WebView2 SDK has no x64 loader."
+          }
+          "WEBVIEW2_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Fetch x64 libmpv
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          asset=$(gh api repos/shinchiro/mpv-winbuild-cmake/releases/latest \
+            -q '.assets[] | select(.name | test("^mpv-dev-x86_64-v3-.*\\.7z$")) | .browser_download_url' | head -n1)
+          if [[ -z "$asset" ]]; then
+            asset=$(gh api repos/shinchiro/mpv-winbuild-cmake/releases/latest \
+              -q '.assets[] | select(.name | test("^mpv-dev-x86_64-.*\\.7z$")) | .browser_download_url' | head -n1)
+          fi
+          mkdir -p "$RUNNER_TEMP/mpv-dev" "$RUNNER_TEMP/mpv"
+          curl -fsSL "$asset" -o "$RUNNER_TEMP/mpv-dev.7z"
+          7z x -y "-o$RUNNER_TEMP/mpv-dev" "$RUNNER_TEMP/mpv-dev.7z" > /dev/null
+          dll=$(find "$RUNNER_TEMP/mpv-dev" -name libmpv-2.dll | head -n1)
+          cp "$dll" "$RUNNER_TEMP/mpv/"
+          echo "MPV_RUNTIME_DIR=$(cygpath -w "$RUNNER_TEMP/mpv")" >> "$GITHUB_ENV"
+
+      - name: Build Windows x64 MSI
+        shell: pwsh
+        working-directory: kmp
+        run: |
+          $code = 10000 + [int]$env:BUILD_NUMBER
+          & .\gradlew.bat `
+            :composeApp:packageReleaseMsi `
+            "-Pnuvio.desktop.versionCode=$code" `
+            "-Pnuvio.desktop.versionName=$env:NOLVIO_APP_VERSION" `
+            "-Pnuvio.webview2.dir=$env:WEBVIEW2_ROOT" `
+            "-Pnuvio.windows.libmpv.runtimeDir=$env:MPV_RUNTIME_DIR" `
+            "-Pcompose.desktop.packaging.checkJdkVendor=false" `
+            --no-configuration-cache `
+            --no-daemon `
+            --stacktrace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Collect x64 MSI
+        shell: bash
+        run: |
+          msi=$(find kmp/composeApp/build/compose/binaries kmp/composeApp/build/compose/release-msis -name '*.msi' 2>/dev/null | head -n1)
+          mkdir -p dist-win-x64
+          cp "$msi" "dist-win-x64/nolvio-windows-${NOLVIO_APP_VERSION}.msi"
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: nolvio-windows-x64-msi
+          path: dist-win-x64/*.msi
+          # Everything is uploaded to R2 and the GitHub Release by the publish job.
+          retention-days: 1
+
+  macos:
+    needs: version
+    if: ${{ needs.version.outputs.macos == 'true' }}
+    # Apple silicon. The DMG is unsigned: Gatekeeper asks once, then the app opens normally.
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      NOLVIO_APP_VERSION: ${{ needs.version.outputs.value }}
+      BUILD_NUMBER: ${{ needs.version.outputs.build_number }}
+      RUNTIME_DIR: kmp/composeApp/src/desktopMain/native/macos/runtime/arm64
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      HOMEBREW_NO_ANALYTICS: 1
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: Noelithub77/nolvio
+          ssh-key: ${{ secrets.NOLVIO_DEPLOY_KEY }}
+          ref: ${{ needs.version.outputs.sha }}
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: gradle/actions/setup-gradle@v6
+
+      # The bundle only changes with Homebrew's mpv, so a weekly key keeps it fresh without rebuilding it each time.
+      - id: week
+        run: echo "value=$(date +%G-%V)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v4
+        with:
+          path: ${{ env.RUNTIME_DIR }}
+          key: macos-libmpv-arm64-${{ steps.week.outputs.value }}
+          restore-keys: macos-libmpv-arm64-
+
+      - name: Bundle libmpv
+        run: |
+          set -euo pipefail
+          if [ -f "$RUNTIME_DIR/libmpv.2.dylib" ]; then
+            echo "Using the cached libmpv bundle"
+            exit 0
+          fi
+          brew install mpv dylibbundler
+          mkdir -p "$RUNTIME_DIR"
+          cp "$(brew --prefix mpv)/lib/libmpv.2.dylib" "$RUNTIME_DIR/"
+          chmod u+w "$RUNTIME_DIR/libmpv.2.dylib"
+          # Copy every Homebrew library libmpv needs beside it and point them all at @loader_path,
+          # so the app runs on Macs without Homebrew.
+          dylibbundler -of -b -x "$RUNTIME_DIR/libmpv.2.dylib" -d "$RUNTIME_DIR" -p @loader_path/
+          install_name_tool -id @rpath/libmpv.2.dylib "$RUNTIME_DIR/libmpv.2.dylib"
+          # dylibbundler can add @loader_path/ twice, and Xcode's linker refuses a duplicate LC_RPATH.
+          for lib in "$RUNTIME_DIR"/*.dylib; do
+            while [ "$(otool -l "$lib" | grep -A2 LC_RPATH | grep -c 'path @loader_path/ ')" -gt 1 ]; do
+              install_name_tool -delete_rpath @loader_path/ "$lib"
+            done
+          done
+          # Editing a library breaks its signature, and Apple silicon refuses unsigned code: sign ad hoc.
+          for lib in "$RUNTIME_DIR"/*.dylib; do codesign --force --sign - "$lib"; done
+          if otool -L "$RUNTIME_DIR"/*.dylib | grep -E '/(opt/homebrew|usr/local)/'; then
+            echo "A bundled library still points into Homebrew" >&2
+            exit 1
+          fi
+
+      - name: Write local.properties
+        env:
+          PUBLIC_PROPERTIES_BASE64: ${{ secrets.NOLVIO_PUBLIC_PROPERTIES_BASE64 }}
+        run: |
+          printf '%s' "$PUBLIC_PROPERTIES_BASE64" | base64 --decode > kmp/local.properties
+          grep -Eq '^NUVIO_SUPABASE_URL=.+' kmp/local.properties
+          grep -Eq '^NUVIO_SUPABASE_ANON_KEY=.+' kmp/local.properties
+
+      - name: Build macOS DMG
+        working-directory: kmp
+        run: |
+          set -euo pipefail
+          ./gradlew :composeApp:packageDmg \
+            -Pnuvio.desktop.versionCode="$((10000 + BUILD_NUMBER))" \
+            -Pnuvio.desktop.versionName="${NOLVIO_APP_VERSION}" \
+            -Pnuvio.macos.arch=arm64 \
+            -Pcompose.desktop.packaging.checkJdkVendor=false \
+            --no-configuration-cache --no-daemon --stacktrace
+          mkdir -p ../dist-macos
+          dmg=$(find composeApp/build/compose/binaries -name '*.dmg' | head -n1)
+          cp "$dmg" "../dist-macos/nolvio-macos-arm64-${NOLVIO_APP_VERSION}.dmg"
+          ls -lh ../dist-macos
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: nolvio-macos-dmg
+          path: dist-macos/*.dmg
+          # Everything is uploaded to R2 and the GitHub Release by the publish job.
+          retention-days: 1
+
+  publish:
+    needs: [version, build, windows-arm64, windows-x64, macos]
+    # A list's result is "failure" when any one of its platforms fails, so publish whatever did build.
+    if: ${{ !cancelled() && needs.version.result == 'success' && (contains(needs.*.result, 'success') || contains(needs.*.result, 'failure')) }}
+    runs-on: ubuntu-latest
+    env:
+      NOLVIO_APP_VERSION: ${{ needs.version.outputs.value }}
+      BUILD_NUMBER: ${{ needs.version.outputs.build_number }}
+      NOLVIO_SHA: ${{ needs.version.outputs.sha }}
+      PUBLIC: https://cdn.nolvio.dpdns.org
+      AWS_ACCESS_KEY_ID: ${{ secrets.NOLVIO_R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.NOLVIO_R2_SECRET_ACCESS_KEY }}
+      AWS_DEFAULT_REGION: auto
+      R2_ENDPOINT: ${{ secrets.NOLVIO_R2_ENDPOINT }}
+    steps:
+      - uses: actions/download-artifact@v5
+        continue-on-error: true
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - id: built
+        name: Check something was built
+        run: |
+          if compgen -G "artifacts/*" > /dev/null; then echo "any=true" >> "$GITHUB_OUTPUT"; else echo "::warning::No platform built, so nothing is published."; fi
+
+      - name: Publish to R2 feeds
+        if: ${{ steps.built.outputs.any == 'true' }}
+        run: |
+          set -euo pipefail
+          tag="v${NOLVIO_APP_VERSION}"
+          s3() { aws s3 "$@" --endpoint-url "${R2_ENDPOINT}"; }
+          s3_cp_retry() {
+            local attempt
+            for attempt in 1 2 3; do
+              if s3 cp "$@"; then
+                return 0
+              fi
+              echo "R2 upload attempt ${attempt} failed, retrying in 5s..." >&2
+              sleep 5
+            done
+            return 1
+          }
+          # publish_feed <feed folder> <files...>: uploads the files under <feed>/<tag>/ and puts this release first in <feed>/releases.json.
+          publish_feed() {
+            local feed=$1 assets='[]' file name ctype release keep_tags prefix
+            shift
+            for file in "$@"; do
+              name=$(basename "${file}")
+              case "${name}" in
+                *.apk) ctype="application/vnd.android.package-archive" ;;
+                *.AppImage) ctype="application/vnd.appimage" ;;
+                *.dmg) ctype="application/x-apple-diskimage" ;;
+                *) ctype="application/x-msi" ;;
+              esac
+              s3_cp_retry "${file}" "s3://nolvio/${feed}/${tag}/${name}" --content-type "${ctype}"
+              assets=$(jq --arg name "${name}" --arg url "${PUBLIC}/${feed}/${tag}/${name}" --argjson size "$(stat -c%s "${file}")" --arg ctype "${ctype}" \
+                '. + [{name: $name, browser_download_url: $url, size: $size, content_type: $ctype}]' <<< "${assets}")
+            done
+            release=$(jq -n --arg tag "${tag}" --arg name "Nolvio ${NOLVIO_APP_VERSION}" --arg body "Build ${BUILD_NUMBER} of ${NOLVIO_SHA::7}." --argjson assets "${assets}" \
+              '{tag_name: $tag, name: $name, body: $body, draft: false, prerelease: false, assets: $assets}')
+            s3 cp "s3://nolvio/${feed}/releases.json" old.json 2>/dev/null || echo '[]' > old.json
+            # A release of this version made elsewhere (the macOS build from scripts/release.py) keeps its body and files.
+            # Keep the newest 3 builds plus the latest build containing each platform asset (.apk, .msi, .AppImage, .dmg)
+            # so partial releases (e.g. Android-only) never prune another platform's latest updater feed entry.
+            jq --argjson r "${release}" '
+              (first(.[] | select(.tag_name == $r.tag_name)) // null) as $old
+              | (if $old then $old + {assets: ([$old.assets[] | select(.name as $n | $r.assets | all(.name != $n))] + $r.assets)} else $r end) as $r
+              | ([$r] + [.[] | select(.tag_name != $r.tag_name)]) as $all
+              | (
+                  $all[:3]
+                  + ([$all[] | select(any(.assets[]?; .name | endswith(".apk")))] | .[:1])
+                  + ([$all[] | select(any(.assets[]?; .name | endswith(".msi")))] | .[:1])
+                  + ([$all[] | select(any(.assets[]?; .name | endswith(".AppImage")))] | .[:1])
+                  + ([$all[] | select(any(.assets[]?; .name | endswith(".dmg")))] | .[:1])
+                )
+              | reduce .[] as $item ([]; if any(.[]; .tag_name == $item.tag_name) then . else . + [$item] end)
+            ' old.json > releases.json
+            keep_tags=$(jq -r '.[].tag_name' releases.json)
+            for prefix in $(s3 ls "s3://nolvio/${feed}/" | awk '/PRE /{gsub("/$", "", $2); print $2}'); do
+              if ! grep -qxF "${prefix}" <<< "${keep_tags}"; then
+                echo "Pruning old ${feed} build from R2: ${prefix}"
+                s3 rm "s3://nolvio/${feed}/${prefix}/" --recursive
+              fi
+            done
+            s3 cp releases.json "s3://nolvio/${feed}/releases.json" --content-type application/json --cache-control "no-cache, max-age=0, must-revalidate"
+            echo "Published ${tag}: ${PUBLIC}/${feed}/releases.json"
+            # A link that always downloads the newest file, e.g. latest/nolvio-macos-arm64.dmg. R2 copies it in place.
+            for file in "$@"; do
+              name=$(basename "${file}")
+              stable=${name/-${NOLVIO_APP_VERSION}./.}
+              [[ "${stable}" != "${name}" ]] || continue
+              s3 cp "s3://nolvio/${feed}/${tag}/${name}" "s3://nolvio/latest/${stable}" --cache-control "no-cache, max-age=0, must-revalidate"
+              echo "Latest: ${PUBLIC}/latest/${stable}"
+            done
+          }
+          shopt -s nullglob
+          tv=(artifacts/nolvio-tv-*.apk)
+          app=(artifacts/nolvio-phone-*.apk artifacts/*.msi artifacts/*.AppImage artifacts/*.dmg)
+          mappings=(artifacts/*.mapping.txt.gz)
+          if [[ ${#tv[@]} -gt 0 ]]; then publish_feed tv "${tv[@]}"; fi
+          if [[ ${#app[@]} -gt 0 ]]; then publish_feed app "${app[@]}"; fi
+          for mf in "${mappings[@]}"; do
+            s3_cp_retry "${mf}" "s3://nolvio/crashes/mappings/$(basename "${mf}")" --content-type "application/gzip"
+          done
+
+      - uses: actions/checkout@v6
+        if: ${{ steps.built.outputs.any == 'true' }}
+        with:
+          repository: Noelithub77/nolvio
+          ssh-key: ${{ secrets.NOLVIO_DEPLOY_KEY }}
+          ref: ${{ needs.version.outputs.sha }}
+          sparse-checkout: kmp/scripts/linux/install.sh
+          sparse-checkout-cone-mode: false
+          path: src
+
+      # The one-line Linux install (`curl -fsSL <r2.dev>/install.sh | sh`) reads the app feed.
+      - name: Publish Linux installer
+        if: ${{ steps.built.outputs.any == 'true' }}
+        run: |
+          aws s3 cp src/kmp/scripts/linux/install.sh s3://nolvio/install.sh --endpoint-url "${R2_ENDPOINT}" \
+            --content-type "text/plain; charset=utf-8" --cache-control "no-cache, max-age=0, must-revalidate"
+
+      # A partial release (only the phone, say) adds its files to the version's release instead of replacing it.
+      - name: Publish GitHub Release
+        if: ${{ steps.built.outputs.any == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="v${NOLVIO_APP_VERSION}"
+          shopt -s nullglob
+          files=(artifacts/*.apk artifacts/*.msi artifacts/*.AppImage artifacts/*.dmg)
+          if gh release view "${tag}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${tag}" "${files[@]}" --repo "${GITHUB_REPOSITORY}" --clobber
+          else
+            gh release create "${tag}" "${files[@]}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "Nolvio ${NOLVIO_APP_VERSION}" \
+              --notes "Build ${BUILD_NUMBER} of ${NOLVIO_SHA::7}."
+          fi
+          # List every asset now on the release (earlier partial runs included) as a shareable R2 link.
+          build=$(gh release view "${tag}" --repo "${GITHUB_REPOSITORY}" --json body -q .body | head -n1 | sed 's/ In-app updates read .*//')
+          links=$(gh release view "${tag}" --repo "${GITHUB_REPOSITORY}" --json assets -q '.assets[].name' | sort | while read -r name; do
+            case "${name}" in
+              nolvio-tv-*.apk) echo "- [${name}](${PUBLIC}/tv/${tag}/${name})" ;;
+              *.apk|*.msi|*.AppImage|*.dmg) echo "- [${name}](${PUBLIC}/app/${tag}/${name})" ;;
+            esac
+          done)
+          printf '%s\n\n## Downloads\n\n%s\n\nIn-app updates read %s/tv/releases.json (TV) and %s/app/releases.json (phone, Windows, Linux, macOS).\n' \
+            "${build}" "${links}" "${PUBLIC}" "${PUBLIC}" > notes.md
+          gh release edit "${tag}" --repo "${GITHUB_REPOSITORY}" --notes-file notes.md

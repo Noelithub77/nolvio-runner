@@ -1,0 +1,172 @@
+name: Nolvio release build
+
+# Builds one Linux-built platform for release.yml (the TV APK, phone APK or Linux AppImage) on
+# `ubuntu-latest`. The caller's build number versions the Android apps.
+on:
+  workflow_call:
+    inputs:
+      platform:
+        description: tv, android or linux
+        type: string
+        required: true
+      version:
+        type: string
+        required: true
+      build_number:
+        type: string
+        required: true
+      sha:
+        description: the private repo's commit to build
+        type: string
+        required: true
+
+jobs:
+  build:
+    name: ${{ inputs.platform }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      NOLVIO_VERSION: ${{ inputs.version }}
+      PLATFORM: ${{ inputs.platform }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: Noelithub77/nolvio
+          ssh-key: ${{ secrets.NOLVIO_DEPLOY_KEY }}
+          ref: ${{ inputs.sha }}
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          # TV builds with 17; the desktop app's AppCDS archive needs 21.
+          java-version: ${{ inputs.platform == 'tv' && 17 || 21 }}
+
+      - uses: gradle/actions/setup-gradle@v6
+
+      - name: Write local.properties and keystore
+        env:
+          PUBLIC_PROPERTIES_BASE64: ${{ secrets.NOLVIO_PUBLIC_PROPERTIES_BASE64 }}
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.NOLVIO_KEYSTORE_BASE64 }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.NOLVIO_KEY_PASSWORD }}
+        run: |
+          props=$([[ "${PLATFORM}" == tv ]] && echo tv/local.properties || echo kmp/local.properties)
+          # Only the public Supabase values: everything in these builds ships to every user.
+          printf '%s' "${PUBLIC_PROPERTIES_BASE64}" | base64 --decode > "${props}"
+          # The AppImage isn't signed, so only the Android apps get the keystore.
+          if [[ "${PLATFORM}" != linux ]]; then
+            keystore="${RUNNER_TEMP}/nolvio.jks"
+            printf '%s' "${RELEASE_KEYSTORE_BASE64}" | base64 --decode > "${keystore}"
+            {
+              echo
+              echo "NUVIO_RELEASE_STORE_FILE=${keystore}"
+              echo "NUVIO_RELEASE_KEY_ALIAS=nolvio"
+              echo "NUVIO_RELEASE_KEY_PASSWORD=${RELEASE_KEY_PASSWORD}"
+              echo "NUVIO_RELEASE_STORE_PASSWORD=${RELEASE_KEY_PASSWORD}"
+            } >> "${props}"
+          fi
+          for name in NUVIO_SUPABASE_URL NUVIO_SUPABASE_ANON_KEY; do
+            grep -Eq "^${name}=.+" "${props}" || { echo "Missing ${name}" >&2; exit 1; }
+          done
+
+      - name: Build Android TV APK
+        if: ${{ inputs.platform == 'tv' }}
+        working-directory: tv
+        run: |
+          # GitHub's runner needs swap for R8.
+          if [[ -z "$(swapon --show)" ]]; then
+            sudo fallocate -l 4G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile
+          fi
+          # GitHub's runner has 2 CPUs and 8 GB. Kotlin compiles inside Gradle instead of a second JVM, so
+          # R8 (most of the build) gets one large heap. ParallelGC suits a one-off batch build.
+          # One 32-bit ARM APK for every TV: it also runs on 64-bit TVs, and many TVs run 32-bit Android.
+          # Lint's release check is skipped; compile and R8 still fail the build on real breakage.
+          ./gradlew :app:assembleFullRelease \
+            -PnolvioBuild=${{ inputs.build_number }} \
+            -Pnolvio.version="${NOLVIO_VERSION}" \
+            -Pnolvio.tv.abi=armeabi-v7a \
+            -Pkotlin.compiler.execution.strategy=in-process \
+            -Dorg.gradle.jvmargs="-Xmx5g -XX:MaxMetaspaceSize=1g -XX:+UseParallelGC -Dfile.encoding=UTF-8" \
+            -x lintVitalFullRelease \
+            --max-workers=2 \
+            --no-daemon \
+            --stacktrace
+          # Installed TVs take the only APK in a release as their update.
+          apks=(app/build/outputs/apk/full/release/*.apk)
+          [[ ${#apks[@]} -eq 1 ]] || { echo "Expected one TV APK, found ${#apks[@]}" >&2; exit 1; }
+          mkdir -p ../dist ../dist-mappings
+          cp "${apks[0]}" "../dist/nolvio-tv-${NOLVIO_VERSION}.apk"
+          if [[ -f app/build/outputs/mapping/fullRelease/mapping.txt ]]; then
+            gzip -c app/build/outputs/mapping/fullRelease/mapping.txt > "../dist-mappings/tv-${NOLVIO_VERSION}.mapping.txt.gz"
+          fi
+
+      - name: Build Android Phone APKs
+        if: ${{ inputs.platform == 'android' }}
+        working-directory: kmp
+        run: |
+          # gradle.properties asks for a 6 GB heap, which leaves R8 swapping on 8 GB. Lint's
+          # release check is skipped; compile and R8 still fail the build on real breakage.
+          ./gradlew :androidApp:assembleFullRelease \
+            -Pnuvio.app.versionName="${NOLVIO_VERSION}" \
+            -Pnuvio.app.versionCode="$((10000 + ${{ inputs.build_number }}))" \
+            -Dorg.gradle.jvmargs="-Xmx5g -XX:MaxMetaspaceSize=1536m -XX:+UseParallelGC -Dfile.encoding=UTF-8" \
+            -x lintVitalFullRelease \
+            --no-daemon \
+            --stacktrace
+          mkdir -p ../dist
+          apks=(androidApp/build/outputs/apk/full/release/*.apk)
+          if [[ ${#apks[@]} -eq 1 ]]; then
+            cp "${apks[0]}" "../dist/nolvio-phone-${NOLVIO_VERSION}.apk"
+          else
+            for apk in "${apks[@]}"; do
+              cp "${apk}" "../dist/nolvio-phone-${NOLVIO_VERSION}-$(basename "${apk}")"
+            done
+          fi
+
+      - name: Build Linux AppImage
+        if: ${{ inputs.platform == 'linux' }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config \
+            libmpv-dev libgtk-3-dev libwebkit2gtk-4.1-dev \
+            libx11-dev libxcomposite-dev libxext-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            squashfs-tools xvfb
+          curl -fsSL https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage \
+            -o "${RUNNER_TEMP}/appimagetool"
+          chmod +x "${RUNNER_TEMP}/appimagetool"
+          # The AppCDS training run launches the app, so it needs a display.
+          (cd kmp && xvfb-run -a ./gradlew :composeApp:createReleaseDistributable \
+            -Pnuvio.desktop.versionCode="$((10000 + ${{ inputs.build_number }}))" \
+            -Pnuvio.desktop.versionName="${NOLVIO_VERSION}" \
+            -Pcompose.desktop.packaging.checkJdkVendor=false \
+            --no-configuration-cache \
+            --no-daemon \
+            --stacktrace)
+          mkdir -p dist
+          bash kmp/scripts/linux/build-appimage.sh \
+            kmp/composeApp/build/compose/binaries/main-release/app/Nolvio \
+            "dist/nolvio-linux-${NOLVIO_VERSION}.AppImage" \
+            "${RUNNER_TEMP}/appimagetool"
+
+      - run: ls -lh dist/
+
+      # The artifact names are what the phone and TV scripts download.
+      - uses: actions/upload-artifact@v5
+        with:
+          name: ${{ inputs.platform == 'tv' && 'nolvio-tv-apk' || inputs.platform == 'android' && 'nolvio-android-apks' || 'nolvio-linux-appimage' }}
+          path: dist/*
+          # Everything is uploaded to R2 and the GitHub Release by the publish job.
+          retention-days: 1
+
+      - uses: actions/upload-artifact@v5
+        if: ${{ inputs.platform == 'tv' }}
+        with:
+          name: nolvio-tv-mapping
+          path: dist-mappings/*
+          if-no-files-found: ignore
+          retention-days: 1
+
+      - name: Remove local.properties
+        if: always()
+        run: rm -f tv/local.properties kmp/local.properties
