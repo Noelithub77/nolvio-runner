@@ -58,6 +58,26 @@ jobs:
         run: |
           version=$(tr -d '[:space:]' < VERSION)
           [[ "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "VERSION must be MAJOR.MINOR.PATCH, got '${version}'" >&2; exit 1; }
+          # Every release must carry user-facing release notes in RELEASE_NOTES.md under `## <VERSION>`.
+          notes=$(python3 - "${version}" RELEASE_NOTES.md <<'PY'
+          import re, sys
+          ver, path = sys.argv[1], sys.argv[2]
+          try:
+              text = open(path, encoding="utf-8").read()
+          except FileNotFoundError:
+              sys.exit(1)
+          m = re.search(rf"(?ms)^##\s+v?{re.escape(ver)}\s*$\n(.*?)(?=^##\s|\Z)", text)
+          if not m:
+              sys.exit(1)
+          body = m.group(1).strip()
+          if len(re.sub(r"\s+", "", body)) < 10:
+              sys.exit(1)
+          print(body)
+          PY
+          ) || {
+            echo "::error::RELEASE_NOTES.md has no release notes for ${version}. Add a '## ${version}' section with user-facing bullet points, commit, push, and re-run." >&2
+            exit 1
+          }
           # Installed apps only update to a higher version, so a release that isn't higher would reach nobody.
           check() {
             local live
@@ -67,7 +87,7 @@ jobs:
               exit 1
             fi
           }
-          # Each feed entry's body reads "Build <n> of <sha>.", the commit its files were built from.
+          # Each feed entry's body ends with (or is) "Build <n> of <sha>.", the commit its files were built from.
           curl -fsSL "https://cdn.nolvio.dpdns.org/tv/releases.json" -o tv.json || echo '[]' > tv.json
           curl -fsSL "https://cdn.nolvio.dpdns.org/app/releases.json" -o app.json || echo '[]' > app.json
           # changed <feed json> <asset name regex> <paths...>: true unless the newest build with that asset
@@ -75,7 +95,7 @@ jobs:
           changed() {
             local feed=$1 asset=$2 sha
             shift 2
-            sha=$(jq -r --arg re "${asset}" '[.[] | select(any(.assets[]?; .name | test($re)))][0].body // ""' "${feed}" | sed -nE 's/.* of ([0-9a-f]{7,40})\..*/\1/p')
+            sha=$(jq -r --arg re "${asset}" '[.[] | select(any(.assets[]?; .name | test($re)))][0].body // ""' "${feed}" | sed -nE 's/.*Build [0-9]+ of ([0-9a-f]{7,40})\..*/\1/p' | head -n1)
             if [[ -z "${sha}" ]] || ! git cat-file -e "${sha}^{commit}" 2>/dev/null; then echo true; return; fi
             if git diff --quiet "${sha}" HEAD -- "$@"; then echo false; else echo true; fi
           }
@@ -134,8 +154,16 @@ jobs:
           fi
           echo "value=${version}" >> "$GITHUB_OUTPUT"
           # Local releases (`ops.py app release`) number their builds too, so stay above every published build.
-          last=$(jq -s '[.[][].body | capture("^Build (?<n>[0-9]+) ").n | tonumber] | max // 0' tv.json app.json)
-          echo "build_number=$(( GITHUB_RUN_NUMBER > last ? GITHUB_RUN_NUMBER : last + 1 ))" >> "$GITHUB_OUTPUT"
+          last=$(jq -s '[.[][].body | capture("(^|\\n)Build (?<n>[0-9]+) of [0-9a-f]").n | tonumber] | max // 0' tv.json app.json)
+          build_num=$(( GITHUB_RUN_NUMBER > last ? GITHUB_RUN_NUMBER : last + 1 ))
+          echo "build_number=${build_num}" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Nolvio v${version} (Build ${build_num})"
+            echo ""
+            echo "${notes}"
+            echo ""
+            echo "**Platforms queued:** ${all:-none}"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   build:
     needs: version
@@ -497,11 +525,39 @@ jobs:
         run: |
           if compgen -G "artifacts/*" > /dev/null; then echo "any=true" >> "$GITHUB_OUTPUT"; else echo "::warning::No platform built, so nothing is published."; fi
 
+      - uses: actions/checkout@v6
+        if: ${{ steps.built.outputs.any == 'true' }}
+        with:
+          repository: Noelithub77/nolvio
+          ssh-key: ${{ secrets.NOLVIO_DEPLOY_KEY }}
+          ref: ${{ needs.version.outputs.sha }}
+          sparse-checkout: |
+            kmp/scripts/install.sh
+            RELEASE_NOTES.md
+          sparse-checkout-cone-mode: false
+          path: src
+
+      - name: Extract release notes
+        if: ${{ steps.built.outputs.any == 'true' }}
+        run: |
+          set -euo pipefail
+          python3 - "${NOLVIO_APP_VERSION}" src/RELEASE_NOTES.md release_notes.txt <<'PY'
+          import re, sys
+          ver, src_path, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
+          text = open(src_path, encoding="utf-8").read()
+          m = re.search(rf"(?ms)^##\s+v?{re.escape(ver)}\s*$\n(.*?)(?=^##\s|\Z)", text)
+          if not m or len(re.sub(r"\s+", "", m.group(1))) < 10:
+              sys.exit(f"Missing release notes for {ver} in RELEASE_NOTES.md")
+          open(out_path, "w", encoding="utf-8").write(m.group(1).strip() + "\n")
+          PY
+
       - name: Publish to R2 feeds
         if: ${{ steps.built.outputs.any == 'true' }}
         run: |
           set -euo pipefail
           tag="v${NOLVIO_APP_VERSION}"
+          notes_text=$(cat release_notes.txt)
+          feed_body="${notes_text}"$'\n\n'"Build ${BUILD_NUMBER} of ${NOLVIO_SHA::7}."
           s3() { aws s3 "$@" --endpoint-url "${R2_ENDPOINT}"; }
           s3_cp_retry() {
             local attempt
@@ -533,7 +589,7 @@ jobs:
               assets=$(jq --arg name "${name}" --arg url "${PUBLIC}/${feed}/${tag}/${name}" --argjson size "$(stat -c%s "${file}")" --arg ctype "${ctype}" \
                 '. + [{name: $name, browser_download_url: $url, size: $size, content_type: $ctype}]' <<< "${assets}")
             done
-            release=$(jq -n --arg tag "${tag}" --arg name "Nolvio ${NOLVIO_APP_VERSION}" --arg body "Build ${BUILD_NUMBER} of ${NOLVIO_SHA::7}." --argjson assets "${assets}" \
+            release=$(jq -n --arg tag "${tag}" --arg name "Nolvio ${NOLVIO_APP_VERSION}" --arg body "${feed_body}" --argjson assets "${assets}" \
               '{tag_name: $tag, name: $name, body: $body, draft: false, prerelease: false, assets: $assets}')
             s3 cp "s3://nolvio/${feed}/releases.json" old.json 2>/dev/null || echo '[]' > old.json
             # A release of this version made elsewhere (the macOS build from scripts/release.py) keeps its body and files.
@@ -582,16 +638,6 @@ jobs:
             s3_cp_retry "${mf}" "s3://nolvio/crashes/mappings/$(basename "${mf}")" --content-type "application/gzip"
           done
 
-      - uses: actions/checkout@v6
-        if: ${{ steps.built.outputs.any == 'true' }}
-        with:
-          repository: Noelithub77/nolvio
-          ssh-key: ${{ secrets.NOLVIO_DEPLOY_KEY }}
-          ref: ${{ needs.version.outputs.sha }}
-          sparse-checkout: kmp/scripts/install.sh
-          sparse-checkout-cone-mode: false
-          path: src
-
       # The one-line Linux and Mac install (`curl -fsSL <cdn>/install.sh | sh`) reads the app feed.
       - name: Publish Linux and Mac installer
         if: ${{ steps.built.outputs.any == 'true' }}
@@ -607,6 +653,8 @@ jobs:
         run: |
           set -euo pipefail
           tag="v${NOLVIO_APP_VERSION}"
+          notes_text=$(cat release_notes.txt)
+          default_build="Build ${BUILD_NUMBER} of ${NOLVIO_SHA::7}."
           shopt -s nullglob
           files=(artifacts/*.apk artifacts/*.msi artifacts/*.AppImage artifacts/*.dmg)
           if gh release view "${tag}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
@@ -615,16 +663,18 @@ jobs:
             gh release create "${tag}" "${files[@]}" \
               --repo "${GITHUB_REPOSITORY}" \
               --title "Nolvio ${NOLVIO_APP_VERSION}" \
-              --notes "Build ${BUILD_NUMBER} of ${NOLVIO_SHA::7}."
+              --notes "${notes_text}"$'\n\n'"${default_build}"
           fi
           # List every asset now on the release (earlier partial runs included) as a shareable R2 link.
-          build=$(gh release view "${tag}" --repo "${GITHUB_REPOSITORY}" --json body -q .body | head -n1 | sed 's/ In-app updates read .*//')
+          existing_build=$(gh release view "${tag}" --repo "${GITHUB_REPOSITORY}" --json body -q .body | grep -oE 'Build [0-9]+ of [0-9a-f]{7,40}\.' | head -n1 || true)
+          build="${existing_build:-${default_build}}"
           links=$(gh release view "${tag}" --repo "${GITHUB_REPOSITORY}" --json assets -q '.assets[].name' | sort | while read -r name; do
             case "${name}" in
               nolvio-tv-*.apk) echo "- [${name}](${PUBLIC}/tv/${tag}/${name})" ;;
               *.apk|*.msi|*.AppImage|*.dmg) echo "- [${name}](${PUBLIC}/app/${tag}/${name})" ;;
             esac
           done)
-          printf '%s\n\n## Downloads\n\n%s\n\nIn-app updates read %s/tv/releases.json (TV) and %s/app/releases.json (phone, Windows, Linux, macOS).\n' \
-            "${build}" "${links}" "${PUBLIC}" "${PUBLIC}" > notes.md
+          printf '%s\n\n## Downloads\n\n%s\n\n%s In-app updates read %s/tv/releases.json (TV) and %s/app/releases.json (phone, Windows, Linux, macOS).\n' \
+            "${notes_text}" "${links}" "${build}" "${PUBLIC}" "${PUBLIC}" > notes.md
           gh release edit "${tag}" --repo "${GITHUB_REPOSITORY}" --notes-file notes.md
+          cat notes.md >> "$GITHUB_STEP_SUMMARY"
