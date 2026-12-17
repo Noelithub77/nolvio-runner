@@ -13,9 +13,11 @@ brew install mpv dylibbundler
 if ! "$(brew --prefix ffmpeg)/bin/ffmpeg" -hide_banner -demuxers 2>/dev/null | grep -qw dash; then
   brew tap-new --no-git nolvio/local >/dev/null
   formula="$(brew --repository nolvio/local)/Formula/ffmpeg.rb"
-  brew cat ffmpeg > "$formula" ||
-    curl -fsSL https://raw.githubusercontent.com/Homebrew/homebrew-core/main/Formula/f/ffmpeg.rb -o "$formula"
-  grep -q -- '--enable-openssl' "$formula" || { echo "Homebrew's ffmpeg formula changed; update this script" >&2; exit 1; }
+  # The exact formula source of the installed bottle, from the commit Homebrew's API names.
+  head=$(curl -fsSL https://formulae.brew.sh/api/formula/ffmpeg.json | jq -r .tap_git_head)
+  curl -fsSL "https://raw.githubusercontent.com/Homebrew/homebrew-core/${head}/Formula/f/ffmpeg.rb" -o "$formula"
+  grep -q -- '--enable-openssl' "$formula" ||
+    { echo "Homebrew's ffmpeg formula changed; update this script" >&2; head -n 20 "$formula" >&2; exit 1; }
   sed -i '' 's/--enable-openssl/--enable-openssl --enable-libxml2/' "$formula"
   brew uninstall --ignore-dependencies ffmpeg
   brew install --build-from-source nolvio/local/ffmpeg
