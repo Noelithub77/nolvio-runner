@@ -1,6 +1,6 @@
 name: Nolvio release
 
-# Builds the private Noelithub77/nolvio (branch nolvio) on this public repo's free runners. One release for every
+# Builds the private Noelithub77/nolvio (branch main) on this public repo's free runners. One release for every
 # Nolvio app, versioned by that repo's VERSION file: the TV APK from tv/, and the phone APK, Windows MSIs, Linux
 # AppImage and macOS DMG from kmp/. Each app keeps its own GitHub-style feed on https://cdn.nolvio.dpdns.org
 # (tv/releases.json and app/releases.json), which its in-app updater reads, the newest of each file is copied to
@@ -47,7 +47,7 @@ jobs:
         with:
           repository: Noelithub77/nolvio
           ssh-key: ${{ secrets.NOLVIO_DEPLOY_KEY }}
-          ref: nolvio
+          ref: main
           fetch-depth: 0
           filter: blob:none
       - id: read

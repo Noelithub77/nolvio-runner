@@ -50,7 +50,7 @@ jobs:
         with:
           repository: Noelithub77/nolvio
           ssh-key: ${{ secrets.NOLVIO_DEPLOY_KEY }}
-          ref: nolvio
+          ref: main
 
       - uses: actions/setup-java@v5
         with:
