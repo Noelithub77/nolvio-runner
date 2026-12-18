@@ -57,6 +57,15 @@ jobs:
               codes = sorted({m for e in t.get("exchanges", []) for m in re.findall(r'"code"\s*:\s*(\d+)', e.get("body") or "")})
               hosts = sorted({host_of(e["url"]) for e in t.get("exchanges", [])})
               line = f"{path.split('/')[-1]}: page requests to {', '.join(hosts)}; codes seen {codes or 'none'}"
+              if path.endswith("-movie.json"):
+                  for e in t.get("exchanges", []):
+                      if "hls.lol" not in e["url"] and "totallyacdn" not in e["url"]:
+                          continue
+                      u = urllib.parse.urlsplit(e["url"])
+                      shape = re.sub(r"[A-Za-z0-9_-]{24,}", "<token>", re.sub(r"\d{3,}", "<n>", u.path))
+                      params = sorted(urllib.parse.parse_qs(u.query).keys())
+                      body = e.get("body") or ""
+                      print(f"   {e['method']} {u.netloc}{shape} params={params} headers={sorted(e.get('headers', {}).keys())} post={'yes' if e.get('postData') else 'no'} answer={'json' if body.lstrip().startswith('{') else ('m3u8' if body.startswith('#EXTM3U') else len(body))}")
               s = t.get("stream")
               if not s:
                   print(line + "; no stream caught"); continue
