@@ -1,0 +1,103 @@
+name: Android TV source audit
+
+# Audits EVERY direct extractor and learned route as a low-RAM Android TV (tv-low: 1.8 GB, 4 cores,
+# 32-bit, 1080p floor, 4K goal) across a 7-title multi-category suite (Digger, Inception, Dune Part Two,
+# Breaking Bad S1E1, Jujutsu Kaisen S2E1, Romancham, Aavesham), then plays discovered streams through
+# Nolvio's real LiveStreamProxy + headless libmpv to verify real video frame decode.
+# The run summary lists every working backend, every broken/empty backend, and per-title timings.
+# Results can also report to the Worker's /events feed ("ciaudit-tv") for shared host health.
+# Anyone can read these logs: the audit prints host names and timings only, never source or secrets.
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      device:
+        description: "TV hardware profile (tv-low, tv-mid, desktop)"
+        type: choice
+        options:
+          - tv-low
+          - tv-mid
+          - desktop
+        default: tv-low
+      titles:
+        # One per line: type|imdb[:season:episode]|Label[|lang]. Empty uses the 7-title default suite.
+        description: "Titles, one per line: movie|tt31450459|Digger"
+        type: string
+        default: ""
+      max_sources:
+        description: "Max streams to playback-verify per title"
+        type: string
+        default: "12"
+      report:
+        description: "Send playback results to shared host health"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nolvio-tv-sources
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: Noelithub77/nolvio
+          ssh-key: ${{ secrets.NOLVIO_DEPLOY_KEY }}
+          ref: nolvio
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: gradle/actions/setup-gradle@v6
+
+      - name: Install libmpv
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends libmpv2
+
+      - name: Build scanner
+        working-directory: core
+        run: ./gradlew :scanner:installDist --no-configuration-cache --no-daemon
+
+      - name: Run Android TV all-sources audit
+        env:
+          JAVA_OPTS: "-Xmx256m"
+          NOLVIO_AUDIT_TITLES: ${{ inputs.titles }}
+          NOLVIO_AUDIT_MAX_SOURCES: ${{ inputs.max_sources || '12' }}
+          NOLVIO_AUDIT_EVENTS_URL: ${{ (github.event_name == 'schedule' || inputs.report) && 'https://tmdb.nolvio.workers.dev/events' || '' }}
+          NOLVIO_AUDIT_REPORT_MD: ${{ github.workspace }}/audit/report.md
+          NOLVIO_AUDIT_REPORT_JSON: ${{ github.workspace }}/audit/report.json
+          NOLVIO_AUDIT_STRICT: "1"
+        run: |
+          export NOLVIO_AUDIT_VERSION="$(tr -d '[:space:]' < VERSION)"
+          core/scanner/build/install/scanner/bin/scanner tv-audit \
+            --device "${{ inputs.device || 'tv-low' }}" \
+            --max-sources "$NOLVIO_AUDIT_MAX_SOURCES" \
+            --out-md "$NOLVIO_AUDIT_REPORT_MD" \
+            --out-json "$NOLVIO_AUDIT_REPORT_JSON" \
+            --strict
+
+      - name: Show report
+        if: always()
+        run: |
+          if [ -f audit/report.md ]; then
+            cat audit/report.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "The Android TV audit wrote no report; see the run step." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: tv-source-audit
+          path: audit/
+          retention-days: 14
