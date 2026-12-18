@@ -23,11 +23,44 @@ jobs:
           p insertunit 'https://api.insertunit.ws/embed/imdb/tt1375666'
           p miruro 'https://miruro.cx/search/__data.json?q=jujutsu%20kaisen'
           p ipinfo 'https://ipinfo.io/json'
+          v=$(curl -s -m 15 -A "$UA" 'https://lmscript.xyz/v1/movies/view?expand=streams,subtitles&id=9517')
+          echo "lookmovie-view $(echo "$v" | jq -r '(.streams // {}) | keys | join(",")' 2>/dev/null || echo bad)"
+          u=$(echo "$v" | jq -r '(.streams // {}) | to_entries[0].value // empty' 2>/dev/null)
+          [ -n "$u" ] && curl -s -o /dev/null -m 15 -A "$UA" -w "lookmovie-playlist %{http_code} %{time_total}s\n" "$u"
           SH
           chmod +x probe.sh
       - name: Direct
         run: |
           ./probe.sh | sed 's/"ip": "[^"]*"/"ip": "-"/'
+      - name: Seal timing
+        run: |
+          for j in runtime wasm; do curl -fsSLO "https://repo1.maven.org/maven2/com/dylibso/chicory/$j/1.7.5/$j-1.7.5.jar"; done
+          curl -fsS -o crush.wasm -H 'Origin: https://cinejoy.pk' -H 'Referer: https://cinejoy.pk/' https://api.wing.st/crush.wasm
+          nproc
+          cat > Seal.java <<'JAVA'
+          import com.dylibso.chicory.runtime.Instance;
+          import com.dylibso.chicory.wasm.Parser;
+          import java.nio.file.*;
+
+          public class Seal {
+              public static void main(String[] a) throws Exception {
+                  var module = Parser.parse(Files.readAllBytes(Path.of(a[0])));
+                  byte[] body = "{\"path\":\"/Light/movie\",\"payload\":{\"tmdb\":\"27205\",\"title\":\"Inception\",\"year\":\"2010\"}}".getBytes();
+                  for (int i = 0; i < 4; i++) {
+                      long t0 = System.nanoTime();
+                      var inst = Instance.builder(module).build();
+                      long t1 = System.nanoTime();
+                      var alloc = inst.export("alloc");
+                      int b = (int) alloc.apply(body.length)[0], s = (int) alloc.apply(44)[0], o = (int) alloc.apply(body.length + 512)[0];
+                      inst.memory().write(b, body); inst.memory().write(s, new byte[44]);
+                      long len = inst.export("seal_request").apply(b, body.length, s, 44, o, body.length + 512)[0];
+                      long t2 = System.nanoTime();
+                      System.out.printf("run %d: instance %d ms, seal %d ms, out %d bytes%n", i, (t1 - t0) / 1_000_000, (t2 - t1) / 1_000_000, len);
+                  }
+              }
+          }
+          JAVA
+          java -cp runtime-1.7.5.jar:wasm-1.7.5.jar Seal.java crush.wasm
       - name: Install WARP
         run: |
           curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor -o /usr/share/keyrings/cloudflare-warp.gpg
