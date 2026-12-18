@@ -1,0 +1,44 @@
+name: Reach probe (temporary)
+
+# Checks whether the built-in sources answer the runner directly and through Cloudflare WARP.
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Write probe
+        run: |
+          cat > probe.sh <<'SH'
+          #!/bin/sh
+          # Prints status, server and time for each built-in source's first request.
+          UA='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36'
+          p() { printf '%-12s ' "$1"; shift; curl -s -o /tmp/probe.body -m 15 -A "$UA" -w '%{http_code} %{time_total}s ' "$@"; printf "%s | " "$(curl -sI -m 10 -A "$UA" "$1" 2>/dev/null | tr -d '\r' | grep -i '^server:' | head -1)"; head -c 90 /tmp/probe.body | tr '\n' ' '; echo; }
+          p cinejoy 'https://api.wing.st/servers' -H 'Origin: https://cinejoy.pk' -H 'Referer: https://cinejoy.pk/'
+          p lookmovie 'https://lmscript.xyz/v1/movies?filters%5Bq%5D=Inception'
+          p insertunit 'https://api.insertunit.ws/embed/imdb/tt1375666'
+          p miruro 'https://miruro.cx/search/__data.json?q=jujutsu%20kaisen'
+          p ipinfo 'https://ipinfo.io/json'
+          SH
+          chmod +x probe.sh
+      - name: Direct
+        run: |
+          ./probe.sh | sed 's/"ip": "[^"]*"/"ip": "-"/'
+      - name: Install WARP
+        run: |
+          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor -o /usr/share/keyrings/cloudflare-warp.gpg
+          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list >/dev/null
+          sudo apt-get update -qq && sudo apt-get install -y -qq cloudflare-warp
+          sleep 3
+          warp-cli --accept-tos registration new
+          warp-cli --accept-tos connect
+          for i in $(seq 1 20); do warp-cli --accept-tos status | grep -q Connected && break; sleep 2; done
+          warp-cli --accept-tos status
+          curl -s https://www.cloudflare.com/cdn-cgi/trace | grep -E '^(warp|colo|loc)='
+      - name: Through WARP
+        run: |
+          ./probe.sh | sed 's/"ip": "[^"]*"/"ip": "-"/'
