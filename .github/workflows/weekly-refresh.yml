@@ -1,0 +1,171 @@
+name: Weekly refresh
+
+# Keeps every app's source list current without an app release. It scans FMHY (and the hand-added
+# sources in core/scanner/added-sources.json) in headless Chrome, plays every direct source in libmpv
+# for a movie, series, anime and Malayalam mix, ranks what played and publishes
+# https://cdn.nolvio.dpdns.org/stream/backends.json, then refreshes the apps' first-run list (Seed.kt).
+# Apps search the ranked sources first and leave the rest for load more.
+# Anyone can read these logs: steps print host names, counts and timings only, never source or secrets.
+on:
+  schedule:
+    - cron: "0 2 * * 1"
+  workflow_dispatch:
+    inputs:
+      discover:
+        description: "Look for new players on FMHY (slower)"
+        type: boolean
+        default: false
+      publish:
+        description: "Publish the list and commit Seed.kt (off: test and rank only)"
+        type: boolean
+        default: true
+      force:
+        description: "Publish even when the result is much worse than the live list"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nolvio-weekly-refresh
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      # A scheduled run always discovers and publishes.
+      DISCOVER: ${{ github.event_name == 'schedule' || inputs.discover }}
+      PUBLISH: ${{ github.event_name == 'schedule' || inputs.publish }}
+      SCANNER: core/scanner/build/install/scanner/bin/scanner
+      AWS_ACCESS_KEY_ID: ${{ secrets.NOLVIO_R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.NOLVIO_R2_SECRET_ACCESS_KEY }}
+      AWS_DEFAULT_REGION: auto
+      R2_ENDPOINT: ${{ secrets.NOLVIO_R2_ENDPOINT }}
+    steps:
+      # The release token (this repo's Contents write) lets the job push Seed.kt.
+      - uses: actions/checkout@v6
+        with:
+          repository: Noelithub77/nolvio
+          token: ${{ secrets.NOLVIO_RELEASE_TOKEN }}
+          ref: main
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: gradle/actions/setup-gradle@v6
+
+      - name: Install libmpv
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends libmpv2
+
+      - name: Build scanner
+        working-directory: core
+        run: ./gradlew :scanner:installDist --no-configuration-cache --no-daemon -q
+
+      - name: Scan
+        env:
+          CHROME: /usr/bin/google-chrome
+          JAVA_OPTS: -Xmx1g
+        run: |
+          mkdir -p out
+          "$SCANNER" scan \
+            --seed core/engine/src/main/kotlin/dev/nol/stream/engine/Seed.kt \
+            --added core/scanner/added-sources.json \
+            --pages 12 \
+            $([ "$DISCOVER" = true ] && echo --wide || echo --skip-discover) \
+            --out out/scan.json
+
+      - name: Play every source
+        env:
+          JAVA_OPTS: -Xmx1g
+          NOLVIO_AUDIT_EVENTS_URL: https://tmdb.nolvio.workers.dev/events
+        run: |
+          NOLVIO_AUDIT_VERSION="$(tr -d '[:space:]' < VERSION)" "$SCANNER" tv-audit \
+            --device desktop \
+            --backends out/scan.json \
+            --out-md out/audit.md \
+            --out-json out/audit.json
+
+      - name: Rank
+        run: |
+          "$SCANNER" publish \
+            --scan out/scan.json \
+            --audit out/audit.json \
+            --added core/scanner/added-sources.json \
+            --summary out/summary.md \
+            --out out/backends.json \
+            $([ "${{ inputs.force }}" = true ] && echo --force)
+
+      - name: Publish
+        if: env.PUBLISH == 'true'
+        run: |
+          aws s3 cp out/backends.json s3://nolvio/stream/backends.json --endpoint-url "$R2_ENDPOINT" \
+            --content-type application/json --cache-control "public, max-age=3600" --only-show-errors
+          curl -fsS "https://cdn.nolvio.dpdns.org/stream/backends.json?v=$GITHUB_RUN_ID" \
+            | jq -e --arg at "$(jq -r .scannedAt out/backends.json)" '.scannedAt == $at and (.players | length > 0)' >/dev/null
+
+      - name: Commit Seed.kt
+        if: env.PUBLISH == 'true'
+        run: |
+          seed=core/engine/src/main/kotlin/dev/nol/stream/engine/Seed.kt
+          "$SCANNER" seed --backends out/backends.json --out "$seed"
+          if git diff --quiet -- "$seed"; then
+            echo "Seed.kt unchanged"
+            exit 0
+          fi
+          git config user.name "nolvio-weekly-refresh"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -q -m "chore(engine): refresh Seed.kt from the weekly refresh" \
+            -m "The first-run player list now follows the ranks published in stream/backends.json." -- "$seed"
+          for attempt in 1 2 3; do
+            git pull -q --rebase origin main && git push -q origin HEAD:main && exit 0
+            sleep 10
+          done
+          exit 1
+
+      - name: Reports
+        if: always()
+        env:
+          CF_API_TOKEN: ${{ secrets.CF_ANALYTICS_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          {
+            if [ -f out/summary.md ]; then cat out/summary.md; else echo "No ranking: see the failed step."; fi
+            echo
+            python3 scripts/source_report.py usage --days 7 || echo "_Usage report failed._"
+            echo
+            aws s3 cp s3://nolvio/jobs/source-leads.json out/leads-seen.json --endpoint-url "$R2_ENDPOINT" --only-show-errors 2>/dev/null || true
+            python3 scripts/source_report.py leads --state out/leads-seen.json --out out/leads.json || echo "_Leads report failed._"
+            if [ -f out/audit.md ]; then
+              echo
+              echo "<details><summary>Playback audit</summary>"
+              echo
+              cat out/audit.md
+              echo
+              echo "</details>"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$PUBLISH" = true ] && [ -f out/leads.json ]; then
+            aws s3 cp out/leads.json s3://nolvio/jobs/source-leads.json --endpoint-url "$R2_ENDPOINT" \
+              --content-type application/json --only-show-errors
+          fi
+          # A built-in source finding nothing needs a code fix; the runner is in the US, so check geo-blocks first.
+          if [ -f out/backends.json ]; then
+            jq -r '.summary.brokenNative // [] | .[]' out/backends.json | while read -r host; do
+              echo "::error::Built-in source $host found nothing; its extractor needs a code fix (or it blocks US visitors)"
+            done
+          fi
+
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: weekly-refresh
+          path: out/
+          retention-days: 14
