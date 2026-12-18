@@ -663,3 +663,26 @@ jobs:
             "${notes_text}" "${links}" "${build}" "${PUBLIC}" "${PUBLIC}" > notes.md
           gh release edit "${tag}" --repo "${GITHUB_REPOSITORY}" --notes-file notes.md
           cat notes.md >> "$GITHUB_STEP_SUMMARY"
+
+      # The same notes and download links on the private source repo, its tag on the commit that was built.
+      # The token is fine-grained: Noelithub77/nolvio only, Contents read and write.
+      - name: Mirror release to the source repo
+        if: ${{ steps.built.outputs.any == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.NOLVIO_RELEASE_TOKEN }}
+          SOURCE_REPO: Noelithub77/nolvio
+        run: |
+          set -euo pipefail
+          if [[ -z "${GH_TOKEN}" ]]; then
+            echo "::warning::NOLVIO_RELEASE_TOKEN is not set, so ${SOURCE_REPO} gets no release."
+            exit 0
+          fi
+          tag="v${NOLVIO_APP_VERSION}"
+          printf '%s\nFiles also on the [runner release](%s/%s/releases/tag/%s).\n' \
+            "$(cat notes.md)" "${GITHUB_SERVER_URL}" "${GITHUB_REPOSITORY}" "${tag}" > source-notes.md
+          if gh release view "${tag}" --repo "${SOURCE_REPO}" >/dev/null 2>&1; then
+            gh release edit "${tag}" --repo "${SOURCE_REPO}" --notes-file source-notes.md
+          else
+            gh release create "${tag}" --repo "${SOURCE_REPO}" --target "${NOLVIO_SHA}" \
+              --title "Nolvio ${NOLVIO_APP_VERSION}" --notes-file source-notes.md --latest
+          fi
