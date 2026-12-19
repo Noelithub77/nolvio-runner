@@ -7,6 +7,10 @@ on:
         type: choice
         options: [main, native-player-controls]
         default: main
+      mac_only:
+        description: Run the Mac runtime check only
+        type: boolean
+        default: false
       sha:
         description: Full source commit on the selected branch
         required: true
@@ -20,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, windows-11-arm, macos-latest]
+        os: ${{ fromJSON(inputs.mac_only && '["macos-latest"]' || '["windows-latest","windows-11-arm","macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     env:
@@ -105,10 +109,16 @@ jobs:
                       print(status, step)
           for marker in ("HeadlessException", "UnsatisfiedLinkError", "NoClassDefFoundError", "NoSuchMethodError",
                          "Could not initialize the OpenGL", "Could not present", "OutOfMemoryError",
+                         "UnsupportedOperationException", "IllegalStateException", "IllegalArgumentException",
+                         "InvocationTargetException", "IllegalComponentStateException", "InvalidPipeException",
+                         "OutOfMemoryError", "NoSuchFieldException", "NoSuchMethodException", "NullPointerException",
+                         "Timed out at", "Release timeout", "pip-no-peer", "pip-no-view", "pip-no-window",
+                         "pip-window-open", "pip-begin-move", "pip-end-move", "pip-move-failed", "pip-closed",
                          "SIGSEGV", "SIGABRT", "TestTimedOutException", "AssertionError", "IllegalAccessException"):
               if marker in log:
                   print(marker)
           if int(sys.argv[1]) or not verified:
+              print("Test line numbers", re.findall(r'\.kt:(\d+)\)', log)[-20:])
               print(sorted(set(re.findall(r'\.kt:\d+:\d+', log)))[:12])
               sys.exit("Runtime check failed or skipped")
           PY
