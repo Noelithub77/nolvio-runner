@@ -130,7 +130,7 @@ jobs:
             build-essential cmake pkg-config \
             libmpv-dev libglib2.0-dev libegl-dev libgl-dev \
             libx11-dev \
-            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base \
             squashfs-tools xvfb
           curl -fsSL https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage \
             -o "${RUNNER_TEMP}/appimagetool"
