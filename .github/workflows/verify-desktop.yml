@@ -1,0 +1,76 @@
+name: Verify desktop player
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full source commit on main
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-11-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_ANALYTICS: 1
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: Noelithub77/nolvio
+          ssh-key: ${{ secrets.NOLVIO_DEPLOY_KEY }}
+          ref: main
+          persist-credentials: false
+      - name: Verify source revision
+        shell: bash
+        env:
+          EXPECTED: ${{ inputs.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED"
+      - uses: actions/setup-java@v5
+        with:
+          distribution: ${{ matrix.os == 'windows-11-arm' && 'microsoft' || 'temurin' }}
+          java-version: 21
+          architecture: ${{ matrix.os == 'windows-latest' && 'x64' || 'aarch64' }}
+      - name: Prepare Windows SDK
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP "webview2.zip"
+          $root = Join-Path $env:RUNNER_TEMP "webview2"
+          Invoke-WebRequest "https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/1.0.4078.44" -OutFile $zip
+          Expand-Archive $zip -DestinationPath $root
+          "WEBVIEW2_ROOT=$root" >> $env:GITHUB_ENV
+      - name: Prepare macOS development library
+        if: runner.os == 'macOS'
+        run: |
+          brew install mpv
+          dir=kmp/composeApp/src/desktopMain/native/macos/runtime/arm64
+          mkdir -p "$dir"
+          cp "$(brew --prefix mpv)/lib/libmpv.2.dylib" "$dir/"
+      - name: Compile and link the native player, then check Kotlin
+        working-directory: kmp
+        shell: bash
+        env:
+          PUBLIC_PROPERTIES_BASE64: ${{ secrets.NOLVIO_PUBLIC_PROPERTIES_BASE64 }}
+        run: |
+          set -eu
+          printf '%s' "$PUBLIC_PROPERTIES_BASE64" | base64 --decode > local.properties
+          unset PUBLIC_PROPERTIES_BASE64
+          args=(--no-configuration-cache --no-daemon --max-workers=2 -Pcompose.desktop.packaging.checkJdkVendor=false)
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            args+=(:composeApp:buildWindowsPlayerBridge "-Pnuvio.webview2.dir=$WEBVIEW2_ROOT")
+          else
+            args+=(:composeApp:buildMacosPlayerBridge -Pnuvio.macos.arch=arm64)
+          fi
+          # Keep compiler output on the ephemeral runner. Only numeric line and error codes are public.
+          if ! ./gradlew "${args[@]}" :composeApp:compileKotlinDesktop > check.log 2>&1; then
+            grep -Eo 'error (C|LNK)[0-9]+|[.](cpp|mm|kt|h)(\([0-9]+\)|:[0-9]+:[0-9]+)|:composeApp:(buildWindowsPlayerBridge|buildMacosPlayerBridge|compileKotlinDesktop) FAILED' check.log | sort -u | head -40 || true
+            exit 1
+          fi
