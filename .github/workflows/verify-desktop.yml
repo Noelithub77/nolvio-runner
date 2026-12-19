@@ -2,8 +2,13 @@ name: Verify desktop player
 on:
   workflow_dispatch:
     inputs:
+      source:
+        description: Source branch
+        type: choice
+        options: [main, native-player-controls]
+        default: main
       sha:
-        description: Full source commit on main
+        description: Full source commit on the selected branch
         required: true
         type: string
 
@@ -26,7 +31,7 @@ jobs:
         with:
           repository: Noelithub77/nolvio
           ssh-key: ${{ secrets.NOLVIO_DEPLOY_KEY }}
-          ref: main
+          ref: ${{ inputs.source == 'native-player-controls' && 'native-player-controls' || 'main' }}
           persist-credentials: false
       - name: Verify source revision
         shell: bash
