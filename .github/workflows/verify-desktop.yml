@@ -43,19 +43,10 @@ jobs:
           distribution: ${{ matrix.os == 'windows-11-arm' && 'microsoft' || 'temurin' }}
           java-version: 21
           architecture: ${{ matrix.os == 'windows-latest' && 'x64' || 'aarch64' }}
-      - name: Prepare Windows SDK
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $zip = Join-Path $env:RUNNER_TEMP "webview2.zip"
-          $root = Join-Path $env:RUNNER_TEMP "webview2"
-          Invoke-WebRequest "https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/1.0.4078.44" -OutFile $zip
-          Expand-Archive $zip -DestinationPath $root
-          "WEBVIEW2_ROOT=$root" >> $env:GITHUB_ENV
       - name: Prepare macOS development library
         if: runner.os == 'macOS'
         run: |
-          brew install mpv
+          brew install mpv ffmpeg
           dir=kmp/composeApp/src/desktopMain/native/macos/runtime/arm64
           mkdir -p "$dir"
           cp "$(brew --prefix mpv)/lib/libmpv.2.dylib" "$dir/"
@@ -70,7 +61,7 @@ jobs:
           unset PUBLIC_PROPERTIES_BASE64
           args=(--no-configuration-cache --no-daemon --max-workers=2 -Pcompose.desktop.packaging.checkJdkVendor=false)
           if [[ "$RUNNER_OS" == "Windows" ]]; then
-            args+=(:composeApp:buildWindowsPlayerBridge "-Pnuvio.webview2.dir=$WEBVIEW2_ROOT")
+            args+=(:composeApp:buildWindowsPlayerBridge)
           else
             args+=(:composeApp:buildMacosPlayerBridge -Pnuvio.macos.arch=arm64)
           fi
@@ -79,3 +70,45 @@ jobs:
             grep -Eo 'error (C|LNK)[0-9]+|[.](cpp|mm|kt|h)(\([0-9]+\)|:[0-9]+:[0-9]+)|:composeApp:(buildWindowsPlayerBridge|buildMacosPlayerBridge|compileKotlinDesktop) FAILED' check.log | sort -u | head -40 || true
             exit 1
           fi
+      - name: Exercise playback in a macOS window
+        if: runner.os == 'macOS'
+        working-directory: kmp
+        timeout-minutes: 20
+        run: |
+          set -eu
+          export NOLVIO_PLAYER_FIXTURE="$RUNNER_TEMP/fixture.mkv"
+          printf '1\n00:00:00,000 --> 00:00:30,000\nTest\n' > "$RUNNER_TEMP/fixture.srt"
+          ffmpeg -nostdin -loglevel error -y -f lavfi -i 'testsrc2=size=640x360:rate=24' \
+            -f lavfi -i 'anullsrc=r=48000:cl=stereo' -i "$RUNNER_TEMP/fixture.srt" \
+            -t 45 -c:v mpeg4 -q:v 6 -c:a aac -c:s srt -threads 2 "$NOLVIO_PLAYER_FIXTURE"
+          result=0
+          ./gradlew --no-configuration-cache --no-daemon --max-workers=2 \
+            -Pcompose.desktop.packaging.checkJdkVendor=false -Pnuvio.macos.arch=arm64 \
+            :composeApp:desktopTest --tests '*NativePlaybackSmokeTest' \
+            --tests '*DesktopControlsTest' --tests '*NativePlayerControllerTeardownTest' \
+            --tests '*DesktopDynamicRangeTest' > runtime.log 2>&1 || result=$?
+          # Publish only known milestones and diagnostic categories. The test XML stays local.
+          python3 - "$result" <<'PY'
+          import glob, pathlib, re, sys
+          import xml.etree.ElementTree as ET
+          log = pathlib.Path("runtime.log").read_text(errors="replace")
+          verified = False
+          for path in glob.glob("composeApp/build/test-results/desktopTest/TEST-*.xml"):
+              root = ET.parse(path).getroot()
+              log += pathlib.Path(path).read_text(errors="replace")
+              if path.endswith(".NativePlaybackSmokeTest.xml"):
+                  verified = all(root.get(k) == v for k, v in
+                                 dict(tests="1", skipped="0", failures="0", errors="0").items())
+          for step in "playback presentation pause seek-speed tracks resume pip pip-frames restore restored-frames shutdown".split():
+              for status in ("begin", "pass"):
+                  if f"player-check {status} {step}\n" in log:
+                      print(status, step)
+          for marker in ("HeadlessException", "UnsatisfiedLinkError", "NoClassDefFoundError", "NoSuchMethodError",
+                         "Could not initialize the OpenGL", "Could not present", "OutOfMemoryError",
+                         "SIGSEGV", "SIGABRT", "TestTimedOutException", "AssertionError", "IllegalAccessException"):
+              if marker in log:
+                  print(marker)
+          if int(sys.argv[1]) or not verified:
+              print(sorted(set(re.findall(r'\.kt:\d+:\d+', log)))[:12])
+              sys.exit("Runtime check failed or skipped")
+          PY
