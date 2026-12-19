@@ -27,8 +27,6 @@ concurrency:
   group: nolvio-kmp-release
   cancel-in-progress: false
 
-env:
-
 jobs:
   version:
     runs-on: ubuntu-latest
