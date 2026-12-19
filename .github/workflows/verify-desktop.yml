@@ -5,7 +5,7 @@ on:
       source:
         description: Source branch
         type: choice
-        options: [main, native-player-controls]
+        options: [main]
         default: main
       mac_only:
         description: Run the Mac runtime check only
@@ -103,11 +103,23 @@ jobs:
               if path.endswith(".NativePlaybackSmokeTest.xml"):
                   verified = all(root.get(k) == v for k, v in
                                  dict(tests="1", skipped="0", failures="0", errors="0").items())
-          for step in "playback presentation pause seek-speed tracks resume pip pip-frames restore restored-frames shutdown".split():
+          for step in "playback presentation pause seek-speed tracks resume mini-resize mini-frames mini-progress mini-restore pip pip-frames restore restored-frames shutdown".split():
               for status in ("begin", "pass"):
                   if f"player-check {status} {step}\n" in log:
                       print(status, step)
-          for marker in ("HeadlessException", "UnsatisfiedLinkError", "NoClassDefFoundError", "NoSuchMethodError",
+          if int(sys.argv[1]) or not verified:
+              print("Gradle exit", int(sys.argv[1]), "smoke test passed", verified)
+              print("Test worker exit codes", re.findall(r"exit value (\d+)", log))
+              for path in pathlib.Path("composeApp").glob("hs_err_pid*.log"):
+                  log += path.read_text(errors="replace")
+              # An AppKit abort can end the JVM before Gradle gets a test report.
+              for path in (pathlib.Path.home() / "Library/Logs/DiagnosticReports").glob("java*.ips"):
+                  log += path.read_text(errors="replace")
+          for marker in ("NSInvalidArgumentException", "NSInternalInconsistencyException",
+                         "NSRangeException", "unrecognized selector", "NSOpenGLContext", "NSOpenGLView",
+                         "SIGBUS", "EXC_BAD_ACCESS", "EXC_CRASH", "SIGILL", "SIGTRAP",
+                         "ClassCastException", "StackOverflowError", "ExceptionInInitializerError",
+                         "HeadlessException", "UnsatisfiedLinkError", "NoClassDefFoundError", "NoSuchMethodError",
                          "Could not initialize the OpenGL", "Could not present", "OutOfMemoryError",
                          "UnsupportedOperationException", "IllegalStateException", "IllegalArgumentException",
                          "InvocationTargetException", "IllegalComponentStateException", "InvalidPipeException",
@@ -119,6 +131,6 @@ jobs:
                   print(marker)
           if int(sys.argv[1]) or not verified:
               print("Test line numbers", re.findall(r'\.kt:(\d+)\)', log)[-20:])
-              print(sorted(set(re.findall(r'\.kt:\d+:\d+', log)))[:12])
+              print("Compiler errors", re.findall(r"^e: .*?\.kt:(\d+:\d+)", log, re.M)[:12])
               sys.exit("Runtime check failed or skipped")
           PY
