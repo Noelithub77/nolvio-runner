@@ -74,6 +74,28 @@ jobs:
             grep -Eo 'error (C|LNK)[0-9]+|[.](cpp|mm|kt|h)(\([0-9]+\)|:[0-9]+:[0-9]+)|:composeApp:(buildWindowsPlayerBridge|buildMacosPlayerBridge|compileKotlinDesktop) FAILED' check.log | sort -u | head -40 || true
             exit 1
           fi
+      - uses: actions/setup-python@v6
+        if: runner.os == 'Windows'
+        with:
+          python-version: '3.13'
+          architecture: ${{ matrix.os == 'windows-latest' && 'x64' || 'arm64' }}
+      - name: Keep a stream on disk and leave nothing behind
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MPV_ARCH: ${{ matrix.os == 'windows-latest' && 'x86_64' || 'aarch64' }}
+        run: |
+          set -eu
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            # The same build the release ships.
+            asset=$(gh api repos/shinchiro/mpv-winbuild-cmake/releases/latest \
+              -q ".assets[] | select(.name | test(\"^mpv-dev-${MPV_ARCH}-[0-9].*[.]7z\$\")) | .browser_download_url" | head -n1)
+            curl -fsSL "$asset" -o "$RUNNER_TEMP/mpv-dev.7z"
+            7z x -y "-o$RUNNER_TEMP/mpv-dev" "$RUNNER_TEMP/mpv-dev.7z" > /dev/null
+            python perf/check_disk_cache.py "$(cygpath -w "$(find "$RUNNER_TEMP/mpv-dev" -name libmpv-2.dll | head -n1)")"
+          else
+            python3 perf/check_disk_cache.py "$(brew --prefix mpv)/lib/libmpv.2.dylib"
+          fi
       - name: Exercise playback in a macOS window
         if: runner.os == 'macOS'
         working-directory: kmp
