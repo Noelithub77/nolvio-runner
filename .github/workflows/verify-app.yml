@@ -49,7 +49,7 @@ jobs:
           printf '%s' "$PUBLIC_PROPERTIES_BASE64" | base64 --decode > local.properties
           unset PUBLIC_PROPERTIES_BASE64
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends build-essential cmake pkg-config libmpv-dev libglib2.0-dev libegl-dev libgl-dev libx11-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base squashfs-tools xvfb > /dev/null
+          sudo apt-get install -y -qq --no-install-recommends build-essential cmake pkg-config libmpv-dev libglib2.0-dev libegl-dev libgl-dev libx11-dev squashfs-tools xvfb > /dev/null
           filters=(); for name in $TESTS; do filters+=(--tests "$name"); done
           result=0
           ./gradlew --no-configuration-cache --no-daemon --continue --max-workers=2 \
