@@ -85,34 +85,42 @@ jobs:
           distribution: ${{ matrix.os == 'windows-11-arm' && 'microsoft' || 'temurin' }}
           java-version: 21
           architecture: ${{ matrix.os == 'windows-latest' && 'x64' || 'aarch64' }}
-      # The player is open source (vendor/compose-media-player), so its log and files may be public.
-      - name: Build the player and play a file and an HLS stream
+      # The same libmpv the release ships. Apple's stream has its sound as a separate track, as YouTube's do.
+      - name: Get libmpv
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MPV_ARCH: ${{ matrix.os == 'windows-latest' && 'x86_64' || 'aarch64' }}
+        run: |
+          set -eu
+          asset=$(gh api repos/shinchiro/mpv-winbuild-cmake/releases/latest \
+            -q ".assets[] | select(.name | test(\"^mpv-dev-${MPV_ARCH}-[0-9].*[.]7z\$\")) | .browser_download_url" | head -n1)
+          curl -fsSL "$asset" -o "$RUNNER_TEMP/mpv-dev.7z"
+          7z x -y "-o$RUNNER_TEMP/mpv-dev" "$RUNNER_TEMP/mpv-dev.7z" > /dev/null
+          echo "NOLVIO_LIBMPV=$(cygpath -w "$(find "$RUNNER_TEMP/mpv-dev" -name libmpv-2.dll | head -n1)")" >> "$GITHUB_ENV"
+          echo "NOLVIO_TRAILER_URLS=https://devstreaming-cdn.apple.com/videos/streaming/examples/img_bipbop_adv_example_ts/master.m3u8 https://media.w3.org/2010/05/sintel/trailer.mp4" >> "$GITHUB_ENV"
+      - name: Play trailers and count their frames
+        working-directory: core
+        shell: bash
+        run: |
+          ./gradlew --no-daemon --max-workers=2 :mpv:test -i > player.log 2>&1 && result=0 || result=$?
+          grep -Eo 'trailer [0-9]+ (opened|did|showed|played|kept).*|[A-Za-z]+[.]kt:[0-9]+|:mpv:[a-zA-Z]+ FAILED' player.log | sort -u | head -30
+          exit $result
+      - name: Draw a trailer in the page
+        if: matrix.os == 'windows-latest'
         working-directory: kmp
         shell: bash
         env:
-          NOLVIO_TRAILER_URLS: https://media.w3.org/2010/05/sintel/trailer.mp4 https://devstreaming-cdn.apple.com/videos/streaming/examples/bipbop_16x9/bipbop_16x9_variant.m3u8
+          PUBLIC_PROPERTIES_BASE64: ${{ secrets.NOLVIO_PUBLIC_PROPERTIES_BASE64 }}
         run: |
-          cat > "$RUNNER_TEMP/collect.gradle" <<'G'
-          allprojects { p -> if (p.path == ':composeMediaPlayer') p.afterEvaluate {
-            p.tasks.register('collectPlayerTest', Copy) {
-              dependsOn 'jvmTestClasses'
-              into "${p.buildDir}/player-test"
-              // Numbered, because some libraries share a file name.
-              p.tasks.named('jvmTest').get().classpath.files.eachWithIndex { f, i ->
-                if (f.name.endsWith('.jar')) from(f) { into 'lib'; rename { "${i}-${it}" } } else from(f) { into "classes$i" }
-              }
-            }
-          } }
-          G
-          ./gradlew --no-configuration-cache --no-daemon --max-workers=2 -I "$(cygpath -m "$RUNNER_TEMP/collect.gradle")" \
-            :composeMediaPlayer:collectPlayerTest :composeMediaPlayer:jvmTest --tests '*Windows*' -i > player.log 2>&1 && result=0 || result=$?
-          grep -E 'trailer [0-9]|^e: |error (C|LNK|MSB)|CMake Error|FAILED|AssertionError|What went wrong|ComposeMediaPlayer|InitWASAPI|BUILD ' player.log | head -60
-          (( result == 0 )) || grep -A12 'What went wrong' player.log | head -40
+          set -eu
+          printf '%s' "$PUBLIC_PROPERTIES_BASE64" | base64 --decode > local.properties
+          unset PUBLIC_PROPERTIES_BASE64
+          result=0
+          ./gradlew --no-configuration-cache --no-daemon --max-workers=2 -Pcompose.desktop.packaging.checkJdkVendor=false \
+            "-Pnuvio.windows.libmpv.runtimeDir=$(dirname "$(cygpath -m "$NOLVIO_LIBMPV")")" \
+            :composeApp:desktopTest --tests '*MpvTrailerVideoTest' > check.log 2>&1 || result=$?
+          # The log can hold source, so only names and line numbers are public.
+          grep -Eo '^e: .*[.]kt:[0-9]+:[0-9]+|:[A-Za-z]+:[A-Za-z]+ FAILED|[A-Za-z]+Test[.]kt:[0-9]+' check.log | sed 's#.*/##' | sort -u | head -40 || true
+          grep -ho '<testsuite [^>]*' composeApp/build/test-results/desktopTest/*.xml | grep -Eo '(tests|skipped|failures|errors)="[0-9]+"' | tr '\n' ' ' || true
           exit $result
-      - uses: actions/upload-artifact@v5
-        if: always() && matrix.os == 'windows-latest'
-        with:
-          name: player-test
-          path: kmp/vendor/compose-media-player/mediaplayer/build/player-test
-          retention-days: 3
-          if-no-files-found: ignore
