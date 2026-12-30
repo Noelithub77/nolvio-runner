@@ -1,0 +1,111 @@
+# Checks one pushed commit without publishing: Android and the desktop tests, and the trailer player on Windows.
+name: Verify app
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full commit on main
+        required: true
+        type: string
+      tests:
+        description: Desktop test filters, separated by spaces
+        default: '*features.library* *features.reels*'
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  SHA: ${{ inputs.sha }}
+
+jobs:
+  app:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: Noelithub77/nolvio
+          ssh-key: ${{ secrets.NOLVIO_DEPLOY_KEY }}
+          ref: main
+          persist-credentials: false
+      - run: test "$(git rev-parse HEAD)" = "$SHA"
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Compile Android and run the desktop tests
+        working-directory: kmp
+        env:
+          PUBLIC_PROPERTIES_BASE64: ${{ secrets.NOLVIO_PUBLIC_PROPERTIES_BASE64 }}
+          TESTS: ${{ inputs.tests }}
+        run: |
+          set -euf
+          printf '%s' "$PUBLIC_PROPERTIES_BASE64" | base64 --decode > local.properties
+          unset PUBLIC_PROPERTIES_BASE64
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends build-essential cmake pkg-config libmpv-dev libglib2.0-dev libegl-dev libgl-dev libx11-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base squashfs-tools xvfb > /dev/null
+          filters=(); for name in $TESTS; do filters+=(--tests "$name"); done
+          result=0
+          ./gradlew --no-configuration-cache --no-daemon --continue --max-workers=2 \
+            -Pcompose.desktop.packaging.checkJdkVendor=false \
+            :composeApp:compileAndroidMain :composeApp:desktopTest "${filters[@]}" > check.log 2>&1 || result=$?
+          # The log can hold source, so only names and line numbers are public.
+          grep -Eo '^e: .*[.]kt:[0-9]+:[0-9]+|:[A-Za-z]+:[A-Za-z]+ FAILED|^[A-Za-z]+Test.* FAILED' check.log | sed 's#.*/##' | sort -u | head -40 || true
+          python3 - <<'PY'
+          import glob, xml.etree.ElementTree as ET
+          roots = [ET.parse(p).getroot() for p in glob.glob("composeApp/build/test-results/desktopTest/*.xml")]
+          print({k: sum(int(r.get(k)) for r in roots) for k in ("tests", "failures", "errors", "skipped")})
+          PY
+          exit $result
+
+  trailer:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: Noelithub77/nolvio
+          ssh-key: ${{ secrets.NOLVIO_DEPLOY_KEY }}
+          ref: main
+          persist-credentials: false
+      - shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SHA"
+      - uses: actions/setup-java@v5
+        with:
+          distribution: ${{ matrix.os == 'windows-11-arm' && 'microsoft' || 'temurin' }}
+          java-version: 21
+          architecture: ${{ matrix.os == 'windows-latest' && 'x64' || 'aarch64' }}
+      # The player is open source (vendor/compose-media-player), so its log and files may be public.
+      - name: Build the player and play a file and an HLS stream
+        working-directory: kmp
+        shell: bash
+        env:
+          NOLVIO_TRAILER_URLS: https://media.w3.org/2010/05/sintel/trailer.mp4 https://devstreaming-cdn.apple.com/videos/streaming/examples/bipbop_16x9/bipbop_16x9_variant.m3u8
+        run: |
+          cat > "$RUNNER_TEMP/collect.gradle" <<'G'
+          allprojects { p -> if (p.path == ':composeMediaPlayer') p.afterEvaluate {
+            p.tasks.register('collectPlayerTest', Copy) {
+              dependsOn 'jvmTestClasses'
+              from(p.tasks.named('jvmTest').map { it.classpath.filter { f -> f.name.endsWith('.jar') } })
+              into "${p.buildDir}/player-test/lib"
+              p.tasks.named('jvmTest').get().classpath.files.findAll { !it.name.endsWith('.jar') }.eachWithIndex { d, i -> from(d) { into "classes$i" } }
+            }
+          } }
+          G
+          ./gradlew --no-configuration-cache --no-daemon --max-workers=2 -I "$(cygpath -m "$RUNNER_TEMP/collect.gradle")" \
+            :composeMediaPlayer:collectPlayerTest :composeMediaPlayer:jvmTest --tests '*Windows*' -i > player.log 2>&1 && result=0 || result=$?
+          grep -E 'trailer [0-9]|^e: |error (C|LNK|MSB)|CMake Error|FAILED|AssertionError|What went wrong|ComposeMediaPlayer|InitWASAPI|BUILD ' player.log | head -60
+          (( result == 0 )) || grep -A12 'What went wrong' player.log | head -40
+          exit $result
+      - uses: actions/upload-artifact@v5
+        if: always() && matrix.os == 'windows-latest'
+        with:
+          name: player-test
+          path: kmp/vendor/compose-media-player/mediaplayer/build/player-test
+          retention-days: 3
+          if-no-files-found: ignore
