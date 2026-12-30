@@ -11,6 +11,10 @@ on:
         description: Desktop test filters, separated by spaces
         default: '*features.library* *features.reels*'
         type: string
+      trailer_only:
+        description: Check only the Windows trailer player
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -20,6 +24,7 @@ env:
 
 jobs:
   app:
+    if: ${{ !inputs.trailer_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -91,9 +96,11 @@ jobs:
           allprojects { p -> if (p.path == ':composeMediaPlayer') p.afterEvaluate {
             p.tasks.register('collectPlayerTest', Copy) {
               dependsOn 'jvmTestClasses'
-              from(p.tasks.named('jvmTest').map { it.classpath.filter { f -> f.name.endsWith('.jar') } })
-              into "${p.buildDir}/player-test/lib"
-              p.tasks.named('jvmTest').get().classpath.files.findAll { !it.name.endsWith('.jar') }.eachWithIndex { d, i -> from(d) { into "classes$i" } }
+              into "${p.buildDir}/player-test"
+              // Numbered, because some libraries share a file name.
+              p.tasks.named('jvmTest').get().classpath.files.eachWithIndex { f, i ->
+                if (f.name.endsWith('.jar')) from(f) { into 'lib'; rename { "${i}-${it}" } } else from(f) { into "classes$i" }
+              }
             }
           } }
           G
