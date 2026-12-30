@@ -98,13 +98,13 @@ jobs:
           curl -fsSL "$asset" -o "$RUNNER_TEMP/mpv-dev.7z"
           7z x -y "-o$RUNNER_TEMP/mpv-dev" "$RUNNER_TEMP/mpv-dev.7z" > /dev/null
           echo "NOLVIO_LIBMPV=$(cygpath -w "$(find "$RUNNER_TEMP/mpv-dev" -name libmpv-2.dll | head -n1)")" >> "$GITHUB_ENV"
-          echo "NOLVIO_TRAILER_URLS=https://devstreaming-cdn.apple.com/videos/streaming/examples/img_bipbop_adv_example_ts/master.m3u8 https://media.w3.org/2010/05/sintel/trailer.mp4" >> "$GITHUB_ENV"
+          echo "NOLVIO_TRAILER_URLS=https://devstreaming-cdn.apple.com/videos/streaming/examples/img_bipbop_adv_example_ts/master.m3u8 https://test-videos.co.uk/vids/bigbuckbunny/mp4/h264/720/Big_Buck_Bunny_720_10s_5MB.mp4" >> "$GITHUB_ENV"
       - name: Play trailers and count their frames
         working-directory: core
         shell: bash
         run: |
           ./gradlew --no-daemon --max-workers=2 :mpv:test -i > player.log 2>&1 && result=0 || result=$?
-          grep -Eo 'trailer [0-9]+ (opened|did|showed|played|kept).*|[A-Za-z]+[.]kt:[0-9]+|:mpv:[a-zA-Z]+ FAILED' player.log | sort -u | head -30
+          grep -Eo 'trailer [0-9]+[ .].*|[A-Za-z]+[.]kt:[0-9]+|:mpv:[a-zA-Z]+ FAILED' player.log | sort -u | head -30
           exit $result
       - name: Draw a trailer in the page
         if: matrix.os == 'windows-latest'
